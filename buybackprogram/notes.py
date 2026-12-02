@@ -1,9 +1,6 @@
 from allianceauth.services.hooks import get_extension_logger
 
-from buybackprogram.app_settings import (
-    BUYBACKPROGRAM_PRICE_AGE_WARNING_LIMIT,
-    BUYBACKPROGRAM_PRICE_SOURCE_NAME,
-)
+from buybackprogram import app_settings
 
 logger = get_extension_logger(__name__)
 
@@ -14,7 +11,7 @@ def note_missing_jita_buy(buy_price, name):
             "icon": "fa-question",
             "color": "red",
             "message": "%s has no buy orders in %s"
-            % (name, BUYBACKPROGRAM_PRICE_SOURCE_NAME),
+            % (name, app_settings.get_price_source_name()),
         }
         return note
     else:
@@ -26,7 +23,7 @@ def note_price_dencity_tax(name, price_dencity, price_dencity_tax):
         note = {
             "icon": "fa-weight-hanging",
             "color": "orange",
-            "message": "%s has price density of %s isk/m³, %s %s low price dencity tax applied"
+            "message": "%s has price density of %s isk/m³, %s %s low price density tax applied"
             % (name, round(price_dencity, 2), price_dencity_tax, "%"),
         }
 
@@ -49,33 +46,40 @@ def note_item_disallowed(item_disallowed, name):
 
 def note_unpublished_item(item_type):
     if not item_type.published:
-        note = {
+        return {
             "icon": "fa-hand-paper",
             "color": "red",
-            "message": "%s is not a published item. It is either an expired item or a copy paste of an item that should not exists ingame."
+            "message": "%s is not a published item. It is either an expired item or a copy paste of an item that should not exist ingame."
             % item_type.name,
         }
     if not item_type.market_group:
-        note = {
+        return {
             "icon": "fa-hand-paper",
             "color": "red",
-            "message": "%s has no market information. Most likely a mission item or a special commondite item that can't be valued by market."
+            "message": "%s has no market information. Most likely a mission item or a special commodity item that can't be valued by market."
             % item_type.name,
         }
-    return note
+    return False
 
 
 def note_missing_typematerials(type_materials, name):
-    if type_materials.count() == 0:
+    if hasattr(type_materials, "count") and not isinstance(
+        type_materials, (list, tuple)
+    ):
+        count = type_materials.count()
+    else:
+        count = len(type_materials) if type_materials else 0
+
+    if count == 0:
         logger.error(
-            "TypeMaterials not found for %s. Did you forget to run buybackprogram_load_data?"
+            "TypeMaterials not found for %s. Did you forget to run esde_load_sde?"
             % name
         )
 
         note = {
             "icon": "fa-exclamation-triangle",
             "color": "red",
-            "message": "Refined price valuation is used in this program but TypeMaterials for %s are missing from the database."
+            "message": "Refined price valuation is used in this program but TypeMaterials for %s are missing from the EVE SDE database."
             % name,
         }
         return note
@@ -97,10 +101,10 @@ def note_item_specific_tax(name, item_tax):
             note = {
                 "icon": "fa-percentage",
                 "color": "green",
-                "message": "%s has an decreased %s %s item specific tax applied on it"
+                "message": "%s has a decreased %s %s item specific tax applied on it"
                 % (name, item_tax, "%"),
             }
-        return note
+            return note
     else:
         return False
 
@@ -138,7 +142,7 @@ def note_npc_price(name):
         "icon": "fa-robot",
         "color": "#5858df",
         "message": "Using NPC buy price for %s instead of %s buy prices"
-        % (name, BUYBACKPROGRAM_PRICE_SOURCE_NAME),
+        % (name, app_settings.get_price_source_name()),
     }
     return note
 
@@ -156,7 +160,7 @@ def note_missing_npc_price(name):
     note = {
         "icon": "fa-question",
         "color": "red",
-        "message": "%s is missing price on database. Run `buybackprogram_load_prices` to fix."
+        "message": "%s is missing an NPC base price in the EVE SDE database. Run `esde_load_sde` to update EVE SDE data."
         % (name),
     }
 
@@ -168,7 +172,7 @@ def note_price_outdated(updated, name):
         "icon": "fa-history",
         "color": "red",
         "message": "Price data for %s has not been updated for more than %s hours"
-        % (name, BUYBACKPROGRAM_PRICE_AGE_WARNING_LIMIT),
+        % (name, app_settings.get_price_age_warning_limit()),
     }
     return note
 

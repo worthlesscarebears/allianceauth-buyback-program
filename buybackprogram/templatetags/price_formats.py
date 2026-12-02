@@ -1,3 +1,5 @@
+from decimal import Decimal, InvalidOperation
+
 from django import template
 
 register = template.Library()
@@ -5,37 +7,38 @@ register = template.Library()
 
 @register.filter
 def price(value):
-    if value:
-        return value + " ISK"
-    else:
+    if value is None or value is False or value == "":
         return "-"
+    return f"{value} ISK"
 
 
 @register.filter
 def tax(value):
-    if value:
-        return str(value) + " %"
-    else:
+    if value is None or value is False or value == "":
         return "-"
+    return f"{value} %"
 
 
 @register.filter
 def comparison(value):
-    if float(value) > 0:
-        return "+ " + str(value) + " %"
-    else:
-        return str(value) + " %"
+    if value is None or value is False or value == "":
+        return "-"
+    try:
+        numeric_value = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return "-"
+    if numeric_value > 0:
+        return f"+ {value} %"
+    return f"{value} %"
 
 
 @register.filter
 def custom_number_format(value, decimal_places=2):
+    if value is None or value is False or value == "":
+        return ""
     try:
-        # Convert the value to a float
-        value = float(value)
-        # Format with a space as the thousand separator and a period as the decimal separator
-        formatted_number = f"{value:,.{decimal_places}f}".replace(",", " ").replace(
-            ".", "."
-        )
-        return formatted_number
-    except (ValueError, TypeError):
+        numeric_value = Decimal(str(value))
+        places = int(decimal_places)
+        return f"{numeric_value:,.{places}f}".replace(",", " ")
+    except (InvalidOperation, ValueError, TypeError):
         return ""

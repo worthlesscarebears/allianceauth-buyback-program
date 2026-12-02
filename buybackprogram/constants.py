@@ -1,3 +1,6 @@
+ASTEROID_CATEGORY_ID = 25
+BLUEPRINT_CATEGORY_ID = 9
+
 # Includes all asteroids, moon ore and ice. All items that can be compressed or refined for minerals*
 ORE_EVE_GROUPS = [
     450,  # Arkonor

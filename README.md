@@ -59,11 +59,10 @@ An Alliance Auth app for creating buyback programs and to allow users calculate 
   - Check if contract contains donations
   - Check for scam contracts mimicing buyback contracts
 - Contract tracking history
-- Supports base price sources from:
-  - [Fuzzwork API](https://market.fuzzwork.co.uk/api/)
-  - [Janice API](https://janice.e-351.com/api/rest/docs/index.html)
+- Supports live base pricing from:
+  - [Janice API](https://janice.e-351.com/api/rest/docs/index.html) (5-day median prices)
   - Use buy, sell or split price as source
-  - Use 5% top average or instant prices for source
+  - Use top 5% average or immediate 5-day median prices for source
 - Supports discord notifications
   - Notifications for accepted contracts
   - Notifications for new contracts
@@ -94,36 +93,30 @@ Update the Eve Online API app used for authentication in your AA installation to
 - `esi-contracts.read_corporation_contracts.v1`
 - `esi-universe.read_structures.v1`
 
-### Step 4 - Data Preload
+### Step 4 - Load EVE SDE Data
 
-Buybackprogram requires a lot of data to function as it is designed to allow your clients to sell you any items that exists in EVE. For this reason pre-loading all the date will take a while. Data pre-loading is used to decrease the amount of API calls made to type and price fetches.
+Buybackprogram uses [django-eveonline-sde](https://github.com/Solar-Helix-Independent-Transport/django-eveonline-sde) for EVE item types, solar systems, market groups, and refining materials.
 
-#### Preload Load Type Data
+To load EVE SDE data run:
 
-To load type data run the command ```python manage.py buybackprogram_load_data```. This will start the preload of all `EveType`, `SolarSystem`, `EveMarketGroup` and `EveTypeMaterial` objects.
+```bash
+python manage.py esde_load_sde
+```
 
-You can follow the progress of the load from your auth dashboard. This task can spike up easily over 100.000 tasks at a time so it is very normal that the queue grows very large while running this task.
+> :warning: You will need to wait for the EVE SDE data to finish loading before using the plugin or configuring buyback programs.
 
-> :warning: You will need to wait for the type data to load up before you can start to use the plugin. Trying to adjust program settings while the required data has not been yet loaded may result in failure of adjusting the settings.
+#### Live Pricing via Janice
 
-#### Preload Price Data
-
-After you have preloaded the type data you can preload price data into the database. Price data preloading is not mandatory but will speed up the first buyback calculations.
-
-> :information_source: If price information is not found for items when the prices are calculated the first time the prices for that item will be fetched during the calculation process. This will increase the calculation time for the contract.
-
-To preload price data run ```python manage.py buybackprogram_load_prices```
+Pasted items are appraised live against the [Janice API](https://janice.e-351.com/api/rest/docs/index.html) using 5-day median prices (top 5% average by default, or immediate prices when `BUYBACKPROGRAM_PRICE_INSTANT_PRICES = True`). Derived ore/material prices (compressed ore variants and refining minerals) are cached in the database for `BUYBACKPROGRAM_PRICE_CACHE_TTL_MINUTES` minutes (default `60`) and refreshed automatically in bulk via Janice when missing or expired.
 
 ### Step 5 - Configure Auth settings
 
-Buyback program requires a few periodic tasks to operate and update its data.
+You must configure `BUYBACKPROGRAM_PRICE_JANICE_API_KEY` in your `local.py` settings file so the calculator can appraise items via Janice.
 
-Buybackprogram is designed to use locally stored prices to speed up the price calculations. It is important that you have the price update task in your periodic tasks so that your prices will update.
-
-By adding the following lines in your `local.py` setting file the program will update the stored item prices at midnight. This same task is also responsible for maintenance tasks such as removing unlinked tracking objects. It will also check for any new contracts and update the statistics page with them every 30 minutes:
+Buyback program also uses periodic Celery tasks to refresh cached item prices, purge unlinked tracking objects, sync ESI contracts, and update program performance statistics:
 
 ```python
-# Buybackprogram price updates, updates prices at midnight
+# Buybackprogram price cache updates and unused tracking cleanup
 CELERYBEAT_SCHEDULE['buybackprogram_update_all_prices'] = {
     'task': 'buybackprogram.tasks.update_all_prices',
     'schedule': crontab(minute=0, hour='0'),
@@ -148,19 +141,17 @@ You may change the following settings by adding the lines in your `local.py` set
 
 Name | Description | Default | Options
 -- | -- | -- | --
-BUYBACKPROGRAM_TRACKING_PREFILL | This is the prefill tag you will have on the tracking description for your contracts | aa-bbp. | Free text input
-BUYBACKPROGRAM_PRICE_SOURCE_ID | Station ID for fetching base prices. Supports IDs listed on [Fuzzwork API](https://market.fuzzwork.co.uk/api/). Does not work with Janice API!| 60003760 | See ID list
-BUYBACKPROGRAM_PRICE_SOURCE_NAME | Display name of your price source. Has no effect on the actual price fetch which uses the ID. | Jita | Free text input
-BUYBACKPROGRAM_PRICE_AGE_WARNING_LIMIT | Limit in hours when an item price is considered as outdated | 48
-BUYBACKPROGRAM_PRICE_METHOD | By default Fuzzwork API will be used for pricing, if this is set to "Janice" then the Janice API will be used. | Fuzzwork | `Fuzzwork`, `Janice`
-BUYBACKPROGRAM_PRICE_INSTANT_PRICES | On default we use top 5% average prices. Set to `true` to change to instant prices | False | `False`, `True`
-BUYBACKPROGRAM_PRICE_JANICE_API_KEY | The API key to access Janice API. | `null` | `G9KwKq3465588VPd6747t95Zh94q3W2E`
-BUYBACKPROGRAM_UNUSED_TRACKING_PURGE_LIMIT | Time limit to remove unlinked tracking objects from the database. Set to 0 to never purge any tracking objects. | 48 | Any number in hours
-BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS | Determines if we will track and store contracts that starts with the prefill phrase but do not have any actual tracking hits in database | True | `True`, `False`
+BUYBACKPROGRAM_TRACKING_PREFILL | This is the prefill tag you will have on the tracking description for your contracts | `aa-bbp` | Free text input
+BUYBACKPROGRAM_PRICE_JANICE_API_KEY | The API key used to access the Janice API (required). | `""` | Your Janice API key
+BUYBACKPROGRAM_PRICE_JANICE_MARKET | Janice market ID used for appraisals and bulk price lookups (2 = Jita 4-4). | `2` | Any valid Janice market ID
+BUYBACKPROGRAM_PRICE_SOURCE_NAME | Display name of your price source shown in the UI. | `Jita` | Free text input
+BUYBACKPROGRAM_PRICE_INSTANT_PRICES | By default top 5% average 5-day median prices are used. Set to `True` to use immediate 5-day median prices instead. | `False` | `False`, `True`
+BUYBACKPROGRAM_PRICE_CACHE_TTL_MINUTES | Cache TTL in minutes for derived ore/material prices stored in `ItemPrices`. | `60` | Any non-negative integer (minutes)
+BUYBACKPROGRAM_PRICE_AGE_WARNING_LIMIT | Limit in hours when a cached item price is considered outdated. | `48` | Any non-negative integer (hours)
+BUYBACKPROGRAM_UNUSED_TRACKING_PURGE_LIMIT | Time limit to remove unlinked tracking objects from the database. Set to 0 to never purge any tracking objects. | `48` | Any number in hours
+BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS | Determines if we will track and store contracts that start with the prefill phrase but do not have any actual tracking hits in database. | `True` | `True`, `False`
 
-Note: If you change your price source for an old install you need to wait for the price update task to run or manually run it to update your current database prices.
-
-Note: Using Janice API, Jita 4-4 prices will be used with the top 5% average price of the 5 day median price for buy and sell orders. No other price sources can be used with Janice
+Note: Prices are sourced from the configured Janice market (`BUYBACKPROGRAM_PRICE_JANICE_MARKET`, default `2` for Jita 4-4) using 5-day median prices (top 5% average by default, or immediate prices if `BUYBACKPROGRAM_PRICE_INSTANT_PRICES = True`).
 
 ### Step 6 - Adjust Permissions
 

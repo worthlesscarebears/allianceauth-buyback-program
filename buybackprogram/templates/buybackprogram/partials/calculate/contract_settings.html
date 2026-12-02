@@ -19,11 +19,11 @@
             </tr>
             <tr>
                 <th>{% trans "I will receive:" %}</th>
-                {% if contract_price_data.contract_net_total >= 0%}
-                    <td data-type="copy_value">{{ contract_price_data.contract_net_total|custom_number_format:2 }}</td>
+                {% if contract_price_data.contract_net_total >= 0 %}
+                    <td data-type="copy_value" data-copy="{{ contract_price_data.contract_net_total|floatformat:'2u' }}">{{ contract_price_data.contract_net_total|custom_number_format:2 }}</td>
                     <td><button data-type="copy"><i class="fa-solid fa-copy"></i></button></td>
                 {% else %}
-                    <td>0 ISK <i><s>{{ contract_price_data.contract_net_total|custom_number_format:2 }} ISK</s></i><td>
+                    <td colspan="2">0 ISK <i><s>{{ contract_price_data.contract_net_total|custom_number_format:2 }} ISK</s></i></td>
                 {% endif %}
 
 
@@ -34,7 +34,11 @@
             </tr>
             <tr>
                 <th>{% trans "Description:" %}</th>
-                <td data-type="copy_value">{{tracking_number}}</td>
-                <td><button data-type="copy"><i class="fas fa-copy"></i></button></td>
+                {% if tracking_number %}
+                    <td data-type="copy_value">{{tracking_number}}</td>
+                    <td><button data-type="copy"><i class="fas fa-copy"></i></button></td>
+                {% else %}
+                    <td colspan="2">-</td>
+                {% endif %}
             </tr>
         </table>

@@ -1,36 +1,36 @@
-import statistics
 import uuid
+from datetime import timedelta
+from decimal import Decimal
 
-import requests
-
+from django.core.exceptions import FieldError
 from django.db import Error
+from django.db.models import Q
 from django.utils import timezone
 from eve_sde.models import ItemType, ItemTypeMaterials
 
 from allianceauth.services.hooks import get_extension_logger
 
-from buybackprogram.app_settings import (
-    BUYBACKPROGRAM_PRICE_AGE_WARNING_LIMIT,
-    BUYBACKPROGRAM_PRICE_INSTANT_PRICES,
-    BUYBACKPROGRAM_PRICE_JANICE_API_KEY,
-    BUYBACKPROGRAM_PRICE_METHOD,
-    BUYBACKPROGRAM_PRICE_SOURCE_ID,
-    BUYBACKPROGRAM_TRACKING_PREFILL,
-)
+from buybackprogram import app_settings
 from buybackprogram.constants import (
+    ASTEROID_CATEGORY_ID,
     BLUE_LOOT_TYPE_IDS,
     BONDS_EVE_GROUPS,
     OPE_EVE_GROUPS,
     ORE_EVE_GROUPS,
     RED_LOOT_TYPE_IDS,
 )
-from buybackprogram.janice import JaniceAppraisalItem
+from buybackprogram.janice import (
+    JaniceAppraisalItem,
+    extract_janice_prices,
+    fetch_bulk_prices,
+)
 from buybackprogram.models import ItemPrices, ProgramItem, Tracking, TrackingItem
 from buybackprogram.notes import (
     note_compressed_price_used,
     note_item_disallowed,
     note_item_specific_tax,
     note_missing_jita_buy,
+    note_missing_npc_price,
     note_missing_typematerials,
     note_no_price_data,
     note_npc_price,
@@ -40,377 +40,587 @@ from buybackprogram.notes import (
     note_refined_price_used,
     note_unpublished_item,
 )
-from buybackprogram.tasks import valid_janice_api_key
 
 logger = get_extension_logger(__name__)
 
 
-def get_item_tax(program, item_id):
+def _to_decimal(value) -> Decimal:
+    if value is None or value is False:
+        return Decimal("0")
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
+def _select_price(buy: Decimal, sell: Decimal, price_type: str) -> Decimal:
+    if price_type == "Sell":
+        return sell
+    if price_type == "Split":
+        return (buy + sell) / Decimal("2")
+    return buy
+
+
+def _effective_volume(eve_type) -> Decimal:
+    if eve_type is None:
+        return Decimal("0")
+    raw_vol = (
+        eve_type.packaged_volume
+        if eve_type.packaged_volume is not None and eve_type.packaged_volume > 0
+        else eve_type.volume
+    )
+    if raw_vol is None:
+        return Decimal("0")
+    vol = _to_decimal(raw_vol)
+    return vol if vol > 0 else Decimal("0")
+
+
+def user_can_access_program(user, program) -> bool:
+    if program.owner.user == user:
+        return True
+
+    restricted_groups = program.restricted_to_group.all()
+    if restricted_groups.exists():
+        if not user.groups.filter(pk__in=restricted_groups.values("pk")).exists():
+            return False
+
+    restricted_states = program.restricted_to_state.all()
+    if restricted_states.exists():
+        user_state = getattr(getattr(user, "profile", None), "state", None)
+        if not user_state or not restricted_states.filter(pk=user_state.pk).exists():
+            return False
+
+    return True
+
+
+def _tax_multiplier(program_tax, item_tax, density_tax) -> tuple[Decimal, Decimal]:
+    total_tax = (
+        _to_decimal(program_tax) + _to_decimal(item_tax) + _to_decimal(density_tax)
+    )
+    effective_tax = min(total_tax, Decimal("100"))
+    multiplier = (Decimal("100") - effective_tax) / Decimal("100")
+    return effective_tax, multiplier
+
+
+def _append_if_truthy(notes_list: list, note) -> None:
+    if note:
+        notes_list.append(note)
+
+
+def _get_item_en_name(item_type: ItemType) -> str:
+    return getattr(item_type, "name_en", None) or item_type.name or ""
+
+
+def _compressed_name_for(name: str) -> str:
+    if name.startswith("Compressed "):
+        return name
+    return f"Compressed {name}"
+
+
+def _lookup_compressed_types_by_names(wanted_names: set[str]) -> dict[str, ItemType]:
+    if not wanted_names:
+        return {}
     try:
-        program_item_settings = ProgramItem.objects.get(
-            program=program, item_type__id=item_id
+        qs = ItemType.objects.filter(
+            Q(name_en__in=wanted_names) | Q(name__in=wanted_names)
         )
+    except FieldError:
+        qs = ItemType.objects.filter(name__in=wanted_names)
 
-        return program_item_settings.item_tax
+    result: dict[str, ItemType] = {}
+    for compressed_type in qs:
+        en_name = getattr(compressed_type, "name_en", None)
+        if en_name:
+            result[en_name] = compressed_type
+        if compressed_type.name:
+            result[compressed_type.name] = compressed_type
+    return result
 
-    except ProgramItem.DoesNotExist:
-        return False
+
+def _get_compressed_type(compression_prices) -> ItemType | None:
+    if not compression_prices:
+        return None
+    cached = compression_prices.get("item_type")
+    if cached is not None:
+        return cached
+    return ItemType.objects.filter(id=compression_prices["id"]).first()
 
 
-def use_npc_price(item, program):
+def _upsert_item_prices(
+    price_map: dict[int, tuple[Decimal, Decimal]],
+    updated,
+) -> dict[int, ItemPrices]:
+    if not price_map:
+        return {}
+
+    existing = {
+        p.eve_type_id: p
+        for p in ItemPrices.objects.filter(eve_type_id__in=price_map.keys())
+    }
+    to_update = []
+    to_create = []
+    result: dict[int, ItemPrices] = {}
+
+    for eve_type_id, (buy, sell) in price_map.items():
+        if eve_type_id in existing:
+            obj = existing[eve_type_id]
+            obj.buy = buy
+            obj.sell = sell
+            obj.updated = updated
+            to_update.append(obj)
+            result[eve_type_id] = obj
+        else:
+            obj = ItemPrices(
+                eve_type_id=eve_type_id,
+                buy=buy,
+                sell=sell,
+                updated=updated,
+            )
+            to_create.append(obj)
+            result[eve_type_id] = obj
+
+    if to_update:
+        ItemPrices.objects.bulk_update(to_update, ["buy", "sell", "updated"])
+    if to_create:
+        ItemPrices.objects.bulk_create(to_create, ignore_conflicts=True)
+
+    return result
+
+
+def get_item_tax(program, item_id, program_items_map=None) -> int:
+    if program_items_map is not None:
+        program_item_settings = program_items_map.get(item_id)
+    else:
+        program_item_settings = ProgramItem.objects.filter(
+            program=program, item_type_id=item_id
+        ).first()
+
+    if program_item_settings and program_item_settings.item_tax is not None:
+        return int(program_item_settings.item_tax)
+    return 0
+
+
+def use_npc_price(item, program) -> bool:
+    group_id = getattr(item, "group_id", None)
+    if group_id is None and getattr(item, "group", None) is not None:
+        group_id = item.group.id
+
     if item.id in BLUE_LOOT_TYPE_IDS and program.blue_loot_npc_price:
         return True
-    elif item.id in RED_LOOT_TYPE_IDS and program.red_loot_npc_price:
+    if item.id in RED_LOOT_TYPE_IDS and program.red_loot_npc_price:
         return True
-    elif item.group.id in OPE_EVE_GROUPS and program.ope_npc_price:
+    if group_id in OPE_EVE_GROUPS and program.ope_npc_price:
         return True
-    elif item.group.id in BONDS_EVE_GROUPS and program.ope_npc_price:
+    if group_id in BONDS_EVE_GROUPS and program.bonds_npc_price:
         return True
-    else:
-        return False
+    return False
 
 
 def get_or_create_prices(item_id: int) -> ItemPrices:
     try:
         return ItemPrices.objects.get(eve_type_id=item_id)
-
     except ItemPrices.DoesNotExist:
         logger.debug(
-            "Item %s does not have prices stored in database, fetching prices now ..."
-            % item_id
+            "Item %s does not have prices stored in database, fetching from Janice ...",
+            item_id,
         )
-        if BUYBACKPROGRAM_PRICE_METHOD == "Fuzzwork":
-            response_fuzzwork = requests.get(
-                "https://market.fuzzwork.co.uk/aggregates/",
-                params={
-                    "types": item_id,
-                    "station": BUYBACKPROGRAM_PRICE_SOURCE_ID,
-                },
-            )
-
-            items_fuzzwork = response_fuzzwork.json()
-
-            buy = float(items_fuzzwork[str(item_id)]["buy"]["max"])
-            logger.debug("Buy price set to %s" % buy)
-            sell = float(items_fuzzwork[str(item_id)]["sell"]["min"])
-            logger.debug("Sell price set to %s" % sell)
-            buy_average = float(items_fuzzwork[str(item_id)]["buy"]["percentile"])
-            logger.debug("Buy average price set to %s" % buy_average)
-            sell_average = float(items_fuzzwork[str(item_id)]["sell"]["percentile"])
-            logger.debug("Sell average price set to %s" % sell_average)
-
-        elif BUYBACKPROGRAM_PRICE_METHOD == "Janice":
-            if valid_janice_api_key():
-                response_janice = requests.get(
-                    f"https://janice.e-351.com/api/rest/v2/pricer/{item_id}",
-                    headers={
-                        "Content-Type": "text/plain",
-                        "X-ApiKey": BUYBACKPROGRAM_PRICE_JANICE_API_KEY,
-                        "accept": "application/json",
-                    },
-                )
-
-                item_janice = response_janice.json()
-
-                buy = float(item_janice["immediatePrices"]["buyPrice5DayMedian"])
-                sell = float(item_janice["immediatePrices"]["sellPrice5DayMedian"])
-                buy_average = float(
-                    item_janice["top5AveragePrices"]["buyPrice5DayMedian"]
-                )
-
-                sell_average = float(
-                    item_janice["top5AveragePrices"]["sellPrice5DayMedian"]
-                )
-            else:
-                logger.error(
-                    "Price setup failed for Janice, invalid API key! Provide a working key or change price source to Fuzzwork"
-                )
-
-                buy = False
-                sell = False
-
-        else:
-            raise f"Unknown pricing method: {BUYBACKPROGRAM_PRICE_METHOD}"
-
+        fetched = fetch_bulk_prices([item_id])
+        buy, sell = fetched.get(item_id, (Decimal("0"), Decimal("0")))
         updated = timezone.now()
-
         try:
-            # Check what prices we should use either instant prices or top 5% percentile
-            logger.debug(
-                "Price type instant price is set to %s"
-                % BUYBACKPROGRAM_PRICE_INSTANT_PRICES
+            price, _ = ItemPrices.objects.update_or_create(
+                eve_type_id=item_id,
+                defaults={"buy": buy, "sell": sell, "updated": updated},
             )
-            if not BUYBACKPROGRAM_PRICE_INSTANT_PRICES:
-                price = ItemPrices.objects.create(
-                    eve_type_id=item_id,
-                    buy=buy_average,
-                    sell=sell_average,
-                    updated=updated,
-                )
-                logger.debug("Price stored in database %s" % price)
-            else:
-                price = ItemPrices.objects.create(
-                    eve_type_id=item_id, buy=buy, sell=sell, updated=updated
-                )
-                logger.debug("Price stored in database %s" % price)
-
             return price
-        except Error as e:
-            raise Exception(f"Error updating prices: ${e}")
+        except Error as exc:
+            raise RuntimeError(f"Error storing prices for {item_id}: {exc}") from exc
 
 
-def getList(dict):
-    return dict.keys()
+def prefetch_prices_for_items(appraisal_items, item_types_by_id, program):
+    now = timezone.now()
+    pasted_type_ids = list(item_types_by_id.keys())
 
+    program_items_by_type_id = {
+        pi.item_type_id: pi
+        for pi in ProgramItem.objects.filter(
+            program=program, item_type_id__in=pasted_type_ids
+        )
+    }
 
-def is_ore(item_id):
-    if item_id in ORE_EVE_GROUPS:
-        return True
-    else:
-        return False
+    # 1. Extract live prices from pasted Janice appraisal items and upsert cache
+    live_price_map: dict[int, tuple[Decimal, Decimal]] = {}
+    for appraisal_item in appraisal_items:
+        eid = appraisal_item.item_type.eid
+        if eid in item_types_by_id:
+            live_price_map[eid] = extract_janice_prices(appraisal_item)
 
+    prices_by_type_id = _upsert_item_prices(live_price_map, now)
 
-def has_buy_price(item):
-    logger.debug("Has buy price: Value is set to %s" % item)
+    # 2. Identify derived type IDs (refined materials & compressed ore variants)
+    ore_types = [t for t in item_types_by_id.values() if is_ore(t)]
+    ore_ids = [t.id for t in ore_types]
+    derived_type_ids: set[int] = set()
 
-    if (
-        not item["raw_prices"]
-        and not item["material_prices"]
-        and not item["compression_prices"]
-        and not item["npc_prices"]
+    materials_by_type_id: dict[int, list[ItemTypeMaterials]] = {}
+    if ore_ids and program.use_refined_value:
+        materials_by_type_id = {oid: [] for oid in ore_ids}
+        materials_qs = ItemTypeMaterials.objects.filter(
+            item_type_id__in=ore_ids,
+            material_item_type__isnull=False,
+            quantity__isnull=False,
+        ).select_related("material_item_type")
+        for material in materials_qs:
+            materials_by_type_id[material.item_type_id].append(material)
+            derived_type_ids.add(material.material_item_type_id)
+
+    compressed_by_type_id: dict[int, ItemType] = {}
+    if ore_types and (
+        program.use_compressed_value or program.compression_price_dencity_modifier
     ):
+        wanted_names: set[str] = set()
+        for ore in ore_types:
+            en_name = _get_item_en_name(ore)
+            if en_name.startswith("Compressed "):
+                compressed_by_type_id[ore.id] = ore
+                derived_type_ids.add(ore.id)
+            elif en_name:
+                wanted_names.add(_compressed_name_for(en_name))
+
+        found_compressed = _lookup_compressed_types_by_names(wanted_names)
+        for ore in ore_types:
+            if ore.id in compressed_by_type_id:
+                continue
+            en_name = _get_item_en_name(ore)
+            compressed_name = _compressed_name_for(en_name)
+            compressed_type = found_compressed.get(compressed_name)
+            if compressed_type is not None:
+                compressed_by_type_id[ore.id] = compressed_type
+                derived_type_ids.add(compressed_type.id)
+
+    # 3. Resolve derived type prices from fresh DB cache, then single bulk Janice call
+    missing_derived = [tid for tid in derived_type_ids if tid not in prices_by_type_id]
+    if missing_derived:
+        ttl_minutes = app_settings.get_price_cache_ttl_minutes()
+        cutoff = now - timedelta(minutes=ttl_minutes)
+        cached_qs = ItemPrices.objects.filter(
+            eve_type_id__in=missing_derived,
+            updated__gte=cutoff,
+        )
+        for cached in cached_qs:
+            prices_by_type_id[cached.eve_type_id] = cached
+
+        still_missing = [tid for tid in missing_derived if tid not in prices_by_type_id]
+        if still_missing:
+            fetched = fetch_bulk_prices(still_missing)
+            to_upsert = {
+                tid: fetched.get(tid, (Decimal("0"), Decimal("0")))
+                for tid in still_missing
+            }
+            prices_by_type_id.update(_upsert_item_prices(to_upsert, now))
+
+    return (
+        prices_by_type_id,
+        compressed_by_type_id,
+        materials_by_type_id,
+        program_items_by_type_id,
+    )
+
+
+def is_ore(item_type_or_group_id) -> bool:
+    if isinstance(item_type_or_group_id, int):
+        return item_type_or_group_id in ORE_EVE_GROUPS
+    if item_type_or_group_id is None:
         return False
-    else:
+
+    group_id = getattr(item_type_or_group_id, "group_id", None)
+    if group_id in ORE_EVE_GROUPS:
         return True
+
+    group = getattr(item_type_or_group_id, "group", None)
+    return bool(
+        group
+        and (group.category_id == ASTEROID_CATEGORY_ID or group.id in ORE_EVE_GROUPS)
+    )
+
+
+def has_buy_price(item) -> bool:
+    logger.debug("Has buy price: Value is set to %s", item)
+
+    raw_prices = item.get("raw_prices")
+    raw_enabled = bool(raw_prices and raw_prices.get("raw_price_used", True))
+    material_enabled = bool(item.get("material_prices"))
+    compression_prices = item.get("compression_prices")
+    compression_enabled = bool(
+        compression_prices and compression_prices.get("compressed_price_used", True)
+    )
+    npc_enabled = bool(item.get("npc_prices"))
+
+    return raw_enabled or material_enabled or compression_enabled or npc_enabled
 
 
 def get_price_dencity_tax(
-    program, item_value, item_volume, item_quantity, is_ore=False
-):
-    # If price dencity tax should be applied
-    if program.price_dencity_modifier:
-        # Check that the item has a volume and the volume is positive. Some items do not have volumes
-        if not item_volume <= 0:
-            # Check if the item should be excluded from density tax (compressable ore)
-            if not program.compression_price_dencity_modifier and is_ore:
-                item_isk_dencity = False
-                logger.debug(
-                    "ISK density: Our item is type ORE and compression_price_dencity_modifier is set to %s, no density tax applied."
-                    % (program.compression_price_dencity_modifier)
-                )
-            else:
-                item_isk_dencity = item_value / item_volume
-
-                logger.debug(
-                    "ISK density: Our item isk dencity is at %s ISK/m³ with value: %s, volume: %s"
-                    % (item_isk_dencity, item_value, item_volume)
-                )
-        else:
-            item_isk_dencity = False
-
-            logger.debug(
-                "ISK density: Item has no volume, no density calculations applied"
-            )
-
-        if item_isk_dencity < program.price_dencity_treshold and item_isk_dencity:
-            logger.debug(
-                "ISK density: Isk dencity %s is under threshold value %s, applying extra taxes of %s"
-                % (
-                    item_isk_dencity,
-                    program.price_dencity_treshold,
-                    program.price_dencity_tax,
-                )
-            )
-
-            return program.price_dencity_tax
-        else:
-            logger.debug(
-                "ISK density: Isk dencity %s is above threshold value %s, no extra taxes added"
-                % (item_isk_dencity, program.price_dencity_treshold)
-            )
-            return False
-    else:
+    program, item_value, item_volume, item_quantity=1, is_ore=False
+) -> int:
+    if not program.price_dencity_modifier:
         logger.debug(
-            "ISK density: Program price density modifier is set to %s, no density calculations applied"
-            % (program.price_dencity_modifier)
+            "ISK density: Program price density modifier is set to %s, no density calculations applied",
+            program.price_dencity_modifier,
         )
-        return False
+        return 0
+
+    if item_volume is None or _to_decimal(item_volume) <= 0:
+        logger.debug("ISK density: Item has no volume, no density calculations applied")
+        return 0
+
+    if item_value is None or _to_decimal(item_value) <= 0:
+        logger.debug("ISK density: Item has no value, no density calculations applied")
+        return 0
+
+    density = _to_decimal(item_value) / _to_decimal(item_volume)
+    threshold = _to_decimal(program.price_dencity_treshold or 0)
+
+    logger.debug(
+        "ISK density: Item density is %s ISK/m³ (value=%s, volume=%s, threshold=%s)",
+        density,
+        item_value,
+        item_volume,
+        threshold,
+    )
+
+    if density < threshold:
+        tax = int(program.price_dencity_tax or 0)
+        logger.debug(
+            "ISK density: Density %s is under threshold %s, applying extra tax %s%%",
+            density,
+            threshold,
+            tax,
+        )
+        return tax
+
+    return 0
 
 
-# This method will get the price information for the item. It will not calculate the values as in price including taxes.
-def get_item_prices(item_type, item: JaniceAppraisalItem, program):
+def get_item_prices(
+    item_type,
+    item: JaniceAppraisalItem,
+    program,
+    prices_cache=None,
+    compressed_map=None,
+    materials_map=None,
+    program_items_map=None,
+):
     notes = []
-    has_price_variants = False
-    name = item_type.name_en
+    display_name = item_type.name
+    en_name = _get_item_en_name(item_type)
     quantity = item.amount
 
-    # Get special taxes and see if our item belongs to this table
-    program_item_settings = ProgramItem.objects.filter(
-        program=program, item_type__id=item_type.id
-    ).first()
+    if program_items_map is not None:
+        program_item_settings = program_items_map.get(item_type.id)
+    else:
+        program_item_settings = ProgramItem.objects.filter(
+            program=program, item_type_id=item_type.id
+        ).first()
 
-    # Get item raw price information
-    item_price = get_or_create_prices(item_type.id)
+    if prices_cache is not None and item_type.id in prices_cache:
+        item_price = prices_cache[item_type.id]
+    elif isinstance(item, JaniceAppraisalItem):
+        buy, sell = extract_janice_prices(item)
+        item_price = ItemPrices(
+            eve_type_id=item_type.id,
+            buy=buy,
+            sell=sell,
+            updated=timezone.now(),
+        )
+    else:
+        item_price = get_or_create_prices(item_type.id)
 
     # Check what items are allowed
     if program.allow_all_items:
-        if program_item_settings:
-            item_disallowed = program_item_settings.disallow_item
-
-            notes.append(note_item_disallowed(item_disallowed, name))
-
-        else:
-            item_disallowed = False
+        item_disallowed = bool(
+            program_item_settings and program_item_settings.disallow_item
+        )
     else:
-        if program_item_settings:
-            item_disallowed = program_item_settings.disallow_item
-
-            notes.append(note_item_disallowed(item_disallowed, name))
-
-        else:
-            item_disallowed = True
-
-            notes.append(note_item_disallowed(item_disallowed, name))
-
-    # If item is somehow not published (expired items etc.)
-    if not item_type.published or not item_type.market_group:
-        item_disallowed = True
-
-        notes.append(note_unpublished_item(item_type))
-
-        logger.debug(
-            "%s published status is %s and market group is %s, item disallowed: %s"
-            % (name, item_type.published, item_type.market_group, item_disallowed)
+        item_disallowed = (not program_item_settings) or bool(
+            program_item_settings.disallow_item
         )
 
-    logger.debug("%s is disallowed: %s" % (name, item_disallowed))
+    if item_disallowed:
+        _append_if_truthy(notes, note_item_disallowed(item_disallowed, display_name))
+
+    # Unpublished or non-market item check
+    if not item_type.published or not item_type.market_group:
+        item_disallowed = True
+        _append_if_truthy(notes, note_unpublished_item(item_type))
+        logger.debug(
+            "%s published status is %s and market group is %s, item disallowed: %s",
+            display_name,
+            item_type.published,
+            item_type.market_group,
+            item_disallowed,
+        )
+
+    logger.debug("%s is disallowed: %s", display_name, item_disallowed)
 
     if not item_disallowed:
-        # If raw ore value should not be taken into account
-        if is_ore(item_type.group.id) and not program.use_raw_ore_value:
-            logger.debug("Raw price not used for %s" % name)
+        item_is_ore = is_ore(item_type)
+        raw_buy = _to_decimal(item_price.buy)
+        raw_sell = _to_decimal(item_price.sell)
+        raw_price_used = not (item_is_ore and not program.use_raw_ore_value)
 
-            item_raw_price = {
-                "id": item_type.id,
-                "volume": item_type.volume,
-                "quantity": quantity,
-                "buy": item_price.buy,
-                "sell": item_price.sell,
-                "raw_price_used": False,
-            }
+        item_raw_price = {
+            "id": item_type.id,
+            "volume": _effective_volume(item_type),
+            "quantity": quantity,
+            "buy": raw_buy,
+            "sell": raw_sell,
+            "raw_price_used": raw_price_used,
+        }
 
-        else:
-            item_raw_price = {
-                "id": item_type.id,
-                "volume": item_type.volume,
-                "quantity": quantity,
-                "buy": item_price.buy,
-                "sell": item_price.sell,
-                "raw_price_used": True,
-            }
+        npc_enabled = use_npc_price(item_type, program)
+        selected_price = _select_price(raw_buy, raw_sell, program.price_type)
+        if raw_price_used and not npc_enabled and selected_price == 0:
+            _append_if_truthy(
+                notes, note_missing_jita_buy(selected_price, display_name)
+            )
 
-        notes.append(note_missing_jita_buy(item_price.buy, name))
+        # Check price age
+        if item_price.updated is not None:
+            update_timediff = (
+                timezone.now() - item_price.updated
+            ).total_seconds() / 3600
+            logger.debug("Raw price data was updated %s hours ago", update_timediff)
+            if update_timediff > app_settings.get_price_age_warning_limit():
+                _append_if_truthy(
+                    notes, note_price_outdated(update_timediff, display_name)
+                )
 
-        # Get time difference since price update
-        update_timediff = timezone.now() - item_price.updated
-
-        # Convert to hours
-        update_timediff = update_timediff.total_seconds() / 3600
-
-        logger.debug("Raw price data was updated %s hours a go" % update_timediff)
-
-        if update_timediff > BUYBACKPROGRAM_PRICE_AGE_WARNING_LIMIT:
-            notes.append(note_price_outdated(update_timediff, name))
-
-        # Check if we should get refined value for the item
-        if is_ore(item_type.group.id) and program.use_refined_value:
+        # Refined variant materials
+        if item_is_ore and program.use_refined_value:
             item_material_price = []
 
-            # Get all refining materials for item
-            type_materials = ItemTypeMaterials.objects.filter(
-                item_type_id=item_type.id
-            ).prefetch_related("item_type")
+            if materials_map is not None:
+                type_materials = materials_map.get(item_type.id, [])
+            else:
+                type_materials = list(
+                    ItemTypeMaterials.objects.filter(
+                        item_type_id=item_type.id,
+                        material_item_type__isnull=False,
+                        quantity__isnull=False,
+                    ).select_related("material_item_type")
+                )
 
-            notes.append(note_missing_typematerials(type_materials, name))
+            _append_if_truthy(
+                notes, note_missing_typematerials(type_materials, display_name)
+            )
 
-            # Get price details for the materials inside the item
+            portion_size = item_type.portion_size or 1
+            if portion_size <= 0:
+                portion_size = 1
+            portion_dec = Decimal(portion_size)
+            qty_dec = Decimal(quantity)
+
             for material in type_materials:
-                material_price = get_or_create_prices(material.material_item_type.id)
+                if material.quantity is None or material.material_item_type is None:
+                    continue
 
-                # Quantity of refined materials
-                material_quantity = (
-                    material.quantity * quantity
-                ) / item_type.portion_size
+                mat_type = material.material_item_type
+                if prices_cache is not None and mat_type.id in prices_cache:
+                    material_price = prices_cache[mat_type.id]
+                else:
+                    material_price = get_or_create_prices(mat_type.id)
 
-                material_type_prices = {
-                    "id": material.material_item_type.id,
-                    "quantity": material_quantity,
-                    "unit_quantity": material.quantity / item_type.portion_size,
-                    "buy": material_price.buy,
-                    "sell": material_price.sell,
-                }
+                mat_qty_dec = Decimal(material.quantity)
+                material_quantity = (mat_qty_dec * qty_dec) / portion_dec
+                unit_quantity = mat_qty_dec / portion_dec
 
-                item_material_price.append(material_type_prices)
+                item_material_price.append(
+                    {
+                        "id": mat_type.id,
+                        "name": mat_type.name,
+                        "quantity": material_quantity,
+                        "unit_quantity": unit_quantity,
+                        "buy": _to_decimal(material_price.buy),
+                        "sell": _to_decimal(material_price.sell),
+                    }
+                )
 
-            has_price_variants = True
-
-            logger.debug("Prices: Got refined values for %s" % name)
-
+            logger.debug("Prices: Got refined values for %s", display_name)
         else:
             item_material_price = False
-            type_materials = False
-            logger.debug("Prices: No refined value used for %s" % name)
+            logger.debug("Prices: No refined value used for %s", display_name)
 
-        # Get compressed versions of the ores that are not yet compressed
-        if is_ore(item_type.group.id):
-            try:
-                if "Compressed" in name:
-                    compresed_name = name
+        # Compressed variant (only when ore AND compressed pricing or compressed volume modifier is enabled)
+        compressed_type_prices = False
+        if item_is_ore and (
+            program.use_compressed_value or program.compression_price_dencity_modifier
+        ):
+            if compressed_map is not None:
+                compressed_type = compressed_map.get(item_type.id)
+            else:
+                compressed_name = _compressed_name_for(en_name)
+                if compressed_name == en_name:
+                    compressed_type = item_type
                 else:
-                    compresed_name = "Compressed " + name
+                    compressed_type = _lookup_compressed_types_by_names(
+                        {compressed_name}
+                    ).get(compressed_name)
 
-                compresed_type = ItemType.objects.filter(name_en=compresed_name).first()
-
-                compression_price = get_or_create_prices(compresed_type.id)
+            if compressed_type is not None:
+                if prices_cache is not None and compressed_type.id in prices_cache:
+                    compression_price = prices_cache[compressed_type.id]
+                else:
+                    compression_price = get_or_create_prices(compressed_type.id)
 
                 compressed_type_prices = {
-                    "id": compression_price.eve_type_id,
+                    "id": compressed_type.id,
+                    "item_type": compressed_type,
                     "quantity": quantity,
-                    "buy": compression_price.buy,
-                    "sell": compression_price.sell,
+                    "buy": _to_decimal(compression_price.buy),
+                    "sell": _to_decimal(compression_price.sell),
+                    "compressed_price_used": bool(program.use_compressed_value),
                 }
-
-                has_price_variants = True
-
                 logger.debug(
-                    "Prices: Got compression prices %s ISK for %s based on original item %s"
-                    % (compression_price.buy, compresed_name, name)
+                    "Prices: Got compression prices %s ISK for %s based on %s",
+                    compression_price.buy,
+                    compressed_type.name,
+                    display_name,
                 )
-            except Exception as e:
-                logger.error(
-                    f"Failed to get compression prices for {compresed_name}: {e}"
-                )
-                compressed_type_prices = False
-
-        # If item can't or should not be compressed
+            else:
+                logger.debug("Prices: No compressed variant found for %s", display_name)
         else:
-            logger.debug("Prices: No compression required/available for %s" % name)
-            compressed_type_prices = False
+            logger.debug(
+                "Prices: No compression required/available for %s", display_name
+            )
 
-        # Get NPC prices
-        if use_npc_price(item_type, program):
-            npc_type_prices = {
-                "id": item_type.id,
-                "quantity": quantity,
-                "buy": item_type.base_price,
-                "sell": False,
-            }
-
-            logger.debug("Prices: Got NPC buy price for %s" % name)
-
+        # NPC prices
+        if npc_enabled:
+            if item_type.base_price is not None and item_type.base_price > 0:
+                npc_base = _to_decimal(item_type.base_price)
+                npc_type_prices = {
+                    "id": item_type.id,
+                    "quantity": quantity,
+                    "buy": npc_base,
+                    "sell": npc_base,
+                }
+                logger.debug("Prices: Got NPC buy price for %s", display_name)
+            else:
+                npc_type_prices = False
+                _append_if_truthy(notes, note_missing_npc_price(display_name))
         else:
-            logger.debug("Prices: No NPC prices required/available for %s" % name)
+            logger.debug(
+                "Prices: No NPC prices required/available for %s", display_name
+            )
             npc_type_prices = False
+
+        enabled_variants = sum(
+            [
+                bool(item_raw_price and item_raw_price["raw_price_used"]),
+                bool(item_material_price),
+                bool(compressed_type_prices and program.use_compressed_value),
+                bool(npc_type_prices),
+            ]
+        )
+        has_price_variants = enabled_variants > 1
 
         prices = {
             "quantity": quantity,
@@ -420,9 +630,9 @@ def get_item_prices(item_type, item: JaniceAppraisalItem, program):
             "compression_prices": compressed_type_prices,
             "npc_prices": npc_type_prices,
             "has_price_variants": has_price_variants,
+            "is_disallowed": False,
             "notes": notes,
         }
-
     else:
         prices = {
             "quantity": quantity,
@@ -431,64 +641,48 @@ def get_item_prices(item_type, item: JaniceAppraisalItem, program):
             "material_prices": False,
             "compression_prices": False,
             "npc_prices": False,
-            "has_price_variants": has_price_variants,
+            "has_price_variants": False,
+            "is_disallowed": True,
             "notes": notes,
         }
 
     return prices
 
 
-def get_item_values(item_type, item_prices, program):
-    type_value = False
-    compression_value = False
-    item_tax = False
-    refined = []
-    compressed = False
-    type_raw_value = False
-    compression_raw_value = False
+def get_item_values(item_type, item_prices, program, program_items_map=None):
+    item_is_ore = is_ore(item_type)
+    program_tax = _to_decimal(program.tax or 0)
+    item_tax = _to_decimal(get_item_tax(program, item_type.id, program_items_map))
 
     # RAW VARIANT VALUES
+    raw_enabled = False
     if item_prices["raw_prices"] and item_prices["raw_prices"]["raw_price_used"]:
         quantity = item_prices["raw_prices"]["quantity"]
-        sell = float(item_prices["raw_prices"]["sell"])
-        buy = float(item_prices["raw_prices"]["buy"])
-        split = statistics.median([sell, buy])
+        qty_dec = Decimal(quantity)
+        buy = _to_decimal(item_prices["raw_prices"]["buy"])
+        sell = _to_decimal(item_prices["raw_prices"]["sell"])
+        price = _select_price(buy, sell, program.price_type)
 
-        # Determine what price type we should use
-        if program.price_type == "Buy":
-            price = buy
-        elif program.price_type == "Sell":
-            price = sell
-        elif program.price_type == "Split":
-            price = split
+        volume = _effective_volume(item_type)
+        if (
+            item_is_ore
+            and program.compression_price_dencity_modifier
+            and item_prices["compression_prices"]
+        ):
+            compressed_version = _get_compressed_type(item_prices["compression_prices"])
+            compressed_vol = _effective_volume(compressed_version)
+            if compressed_vol > 0:
+                volume = compressed_vol
 
-        logger.debug(
-            "Using price value type '%s' with value %s" % (program.price_type, price)
+        price_dencity = (price / volume) if volume > 0 else False
+        price_dencity_tax = _to_decimal(
+            get_price_dencity_tax(program, price, volume, quantity, item_is_ore)
+        )
+        total_tax, tax_multiplier = _tax_multiplier(
+            program_tax, item_tax, price_dencity_tax
         )
 
-        volume = (
-            item_type.volume
-            if item_type.packaged_volume is None
-            else item_type.packaged_volume
-        )
-        if volume > 0:
-            price_dencity = price / volume
-        else:
-            price_dencity = False
-        price_dencity_tax = get_price_dencity_tax(
-            program,
-            price,
-            volume,
-            quantity,
-            is_ore(item_type.group.id),
-        )
-        program_tax = program.tax
-        item_tax = get_item_tax(program, item_type.id)
-        tax_multiplier = (100 - (program_tax + item_tax + price_dencity_tax)) / 100
-
-        logger.debug("Values: Calculating type value for %s" % item_type)
-
-        type_raw_value = quantity * price
+        type_raw_value = qty_dec * price
         type_value = type_raw_value * tax_multiplier
 
         raw_item = {
@@ -500,7 +694,7 @@ def get_item_values(item_type, item_prices, program):
             "program_tax": program_tax,
             "item_tax": item_tax,
             "price_dencity_tax": price_dencity_tax,
-            "total_tax": program_tax + item_tax + price_dencity_tax,
+            "total_tax": total_tax,
             "price_dencity": price_dencity,
             "unit_value": price * tax_multiplier,
             "raw_value": type_raw_value,
@@ -508,12 +702,15 @@ def get_item_values(item_type, item_prices, program):
             "is_buy_value": False,
             "notes": [],
         }
-
-        raw_item["notes"].append(
-            note_price_dencity_tax(raw_item["name"], price_dencity, price_dencity_tax)
+        _append_if_truthy(
+            raw_item["notes"],
+            note_price_dencity_tax(raw_item["name"], price_dencity, price_dencity_tax),
         )
-        raw_item["notes"].append(note_item_specific_tax(item_type.name, item_tax))
-
+        _append_if_truthy(
+            raw_item["notes"],
+            note_item_specific_tax(item_type.name, item_tax),
+        )
+        raw_enabled = True
     else:
         raw_item = {
             "unit_value": False,
@@ -523,148 +720,114 @@ def get_item_values(item_type, item_prices, program):
         }
 
     # REFINED VARIANT VALUES
+    refined_enabled = False
     if item_prices["material_prices"] and program.use_refined_value:
+        density_price = Decimal("0")
+        density_volume = Decimal("0")
+        density_qty = item_prices["quantity"]
+
+        if (
+            program.compression_price_dencity_modifier
+            and item_prices["compression_prices"]
+        ):
+            compressed_version = _get_compressed_type(item_prices["compression_prices"])
+            compressed_vol = _effective_volume(compressed_version)
+            if compressed_vol > 0:
+                density_volume = compressed_vol
+                density_price = _select_price(
+                    _to_decimal(item_prices["compression_prices"]["buy"]),
+                    _to_decimal(item_prices["compression_prices"]["sell"]),
+                    program.price_type,
+                )
+                density_qty = item_prices["compression_prices"]["quantity"]
+
+        if density_volume <= 0 and item_prices["raw_prices"]:
+            density_volume = _effective_volume(item_type)
+            density_price = _select_price(
+                _to_decimal(item_prices["raw_prices"]["buy"]),
+                _to_decimal(item_prices["raw_prices"]["sell"]),
+                program.price_type,
+            )
+            density_qty = item_prices["raw_prices"]["quantity"]
+
+        price_dencity = (
+            (density_price / density_volume) if density_volume > 0 else False
+        )
+        price_dencity_tax = _to_decimal(
+            get_price_dencity_tax(
+                program, density_price, density_volume, density_qty, item_is_ore
+            )
+        )
+        total_tax, tax_multiplier = _tax_multiplier(
+            program_tax, item_tax, price_dencity_tax
+        )
+        refining_rate = _to_decimal(program.refining_rate or 0) / Decimal("100")
+
         refined = {
             "materials": [],
-            "buy": False,
-            "unit_value": False,
-            "total_tax": False,
-            "raw_value": False,
-            "item_tax": False,
-            "value": False,
+            "buy": Decimal("0"),
+            "unit_value": Decimal("0"),
+            "total_tax": total_tax,
+            "raw_value": Decimal("0"),
+            "item_tax": item_tax,
+            "value": Decimal("0"),
             "is_buy_value": False,
             "notes": [],
         }
-
-        item_tax = get_item_tax(program, item_type.id)
-
-        # Check if compressed price is used. If yes we will use compression price density. If not we will use raw price density.
-        if item_prices["compression_prices"]:
-            compressed_version = ItemType.objects.filter(
-                id=item_prices["compression_prices"]["id"]
-            ).first()
-
-            logger.debug(
-                "Values: Compression price model in TRUE. Checking price density for %s based on %s density"
-                % (item_type.name, compressed_version.name)
-            )
-
-            price_dencity = (
-                float(item_prices["compression_prices"]["buy"])
-                / compressed_version.volume
-            )
-
-            price_dencity_tax = get_price_dencity_tax(
-                program,
-                float(item_prices["compression_prices"]["buy"]),
-                compressed_version.volume,
-                item_prices["compression_prices"]["quantity"],
-                is_ore(item_type.group.id),
-            )
-
-            logger.debug(
-                "Values: Got price density for refined %s of %s with tax %s"
-                % (item_type.name, price_dencity, price_dencity_tax)
-            )
-
-        else:
-            logger.debug(
-                "Values: Compression price model is FALSE. Checking price density for %s based on raw variant"
-                % (item_type.name)
-            )
-
-            volume = (
-                item_type.volume
-                if item_type.packaged_volume is None
-                else item_type.packaged_volume
-            )
-            if volume > 0:
-                price_dencity = float(item_prices["raw_prices"]["buy"]) / volume
-            else:
-                price_dencity = False
-
-            price_dencity_tax = get_price_dencity_tax(
-                program,
-                float(item_prices["raw_prices"]["buy"]),
-                volume,
-                item_prices["raw_prices"]["quantity"],
-                is_ore(item_type.group.id),
-            )
-
-            logger.debug(
-                "Values: Got price density for refined %s of %s with tax %s"
-                % (item_type.name, price_dencity, price_dencity_tax)
-            )
-
-        # Add possible notes about low price density
-        refined["notes"].append(
-            note_price_dencity_tax(item_type.name, price_dencity, price_dencity_tax)
+        _append_if_truthy(
+            refined["notes"],
+            note_price_dencity_tax(item_type.name, price_dencity, price_dencity_tax),
         )
 
         for material in item_prices["material_prices"]:
-            materials = ItemType.objects.filter(id=material["id"]).first()
+            mat_name = material.get("name")
+            if mat_name is None:
+                mat_obj = ItemType.objects.filter(id=material["id"]).first()
+                mat_name = mat_obj.name if mat_obj else str(material["id"])
 
-            quantity = material["quantity"]
-            sell = float(material["sell"])
-            buy = float(material["buy"])
-            split = statistics.median([sell, buy])
+            mat_quantity = _to_decimal(material["quantity"])
+            mat_unit_quantity = _to_decimal(material["unit_quantity"])
+            buy = _to_decimal(material["buy"])
+            sell = _to_decimal(material["sell"])
+            price = _select_price(buy, sell, program.price_type)
 
-            # Determine what price type we should use
-            if program.price_type == "Buy":
-                price = buy
-                logger.debug(
-                    "Using price type '%s' with value %s" % (program.price_type, price)
-                )
-            elif program.price_type == "Sell":
-                price = sell
-                logger.debug(
-                    "Using price type '%s' with value %s" % (program.price_type, price)
-                )
-            elif program.price_type == "Split":
-                price = split
-                logger.debug(
-                    "Using price type '%s' with value %s" % (program.price_type, price)
-                )
-            program_tax = program.tax
-            refining_rate = float(program.refining_rate) / 100
-            tax_multiplier = (100 - (program_tax + item_tax + price_dencity_tax)) / 100
-
-            raw_value = quantity * refining_rate * price
-            value = raw_value * tax_multiplier
+            mat_raw_value = mat_quantity * refining_rate * price
+            mat_value = mat_raw_value * tax_multiplier
 
             r = {
                 "id": material["id"],
-                "name": materials.name,
-                "quantity": quantity * refining_rate,
+                "name": mat_name,
+                "quantity": mat_quantity * refining_rate,
                 "buy": buy,
                 "sell": sell,
                 "program_tax": program_tax,
                 "item_tax": item_tax,
                 "price_dencity_tax": price_dencity_tax,
-                "total_tax": program_tax + item_tax + price_dencity_tax,
+                "total_tax": total_tax,
                 "price_dencity": price_dencity,
                 "unit_value": price * tax_multiplier,
-                "raw_value": raw_value,
-                "value": value,
+                "raw_value": mat_raw_value,
+                "value": mat_value,
                 "notes": [],
             }
-
-            r["notes"].append(
-                note_price_dencity_tax(item_type.name, price_dencity, price_dencity_tax)
+            _append_if_truthy(
+                r["notes"],
+                note_price_dencity_tax(
+                    item_type.name, price_dencity, price_dencity_tax
+                ),
             )
-
             refined["materials"].append(r)
 
             refined["buy"] += buy
-            refined["value"] += value
-            refined["raw_value"] += raw_value
-            refined["item_tax"] = item_tax
-            refined["total_tax"] = program_tax + item_tax + price_dencity_tax
+            refined["value"] += mat_value
+            refined["raw_value"] += mat_raw_value
             refined["unit_value"] += (
-                price * tax_multiplier * material["unit_quantity"] * refining_rate
+                price * tax_multiplier * mat_unit_quantity * refining_rate
             )
 
-    else:
+        refined_enabled = len(refined["materials"]) > 0
+
+    if not refined_enabled:
         refined = {
             "value": False,
             "buy": False,
@@ -674,82 +837,61 @@ def get_item_values(item_type, item_prices, program):
             "notes": False,
         }
 
-    logger.debug("Values: Item refined value is %s" % refined["unit_value"])
-
     # COMPRESSION VARIANT VALUES
+    compressed_enabled = False
     if item_prices["compression_prices"] and program.use_compressed_value:
-        compressed_version = ItemType.objects.filter(
-            id=item_prices["compression_prices"]["id"]
-        ).first()
+        compressed_version = _get_compressed_type(item_prices["compression_prices"])
+        if compressed_version is not None:
+            quantity = item_prices["compression_prices"]["quantity"]
+            qty_dec = Decimal(quantity)
+            buy = _to_decimal(item_prices["compression_prices"]["buy"])
+            sell = _to_decimal(item_prices["compression_prices"]["sell"])
+            price = _select_price(buy, sell, program.price_type)
 
-        quantity = item_prices["compression_prices"]["quantity"]
-        buy = float(item_prices["compression_prices"]["buy"])
-        sell = float(item_prices["compression_prices"]["sell"])
-        split = statistics.median([sell, buy])
-
-        # Determine what price type we should use
-        if program.price_type == "Buy":
-            price = buy
-            logger.debug(
-                "Using price type '%s' with value %s" % (program.price_type, price)
+            compressed_vol = _effective_volume(compressed_version)
+            price_dencity = (price / compressed_vol) if compressed_vol > 0 else False
+            price_dencity_tax = _to_decimal(
+                get_price_dencity_tax(
+                    program, price, compressed_vol, quantity, item_is_ore
+                )
             )
-        elif program.price_type == "Sell":
-            price = sell
-            logger.debug(
-                "Using price type '%s' with value %s" % (program.price_type, price)
+            total_tax, tax_multiplier = _tax_multiplier(
+                program_tax, item_tax, price_dencity_tax
             )
-        elif program.price_type == "Split":
-            price = split
-            logger.debug(
-                "Using price type '%s' with value %s" % (program.price_type, price)
+
+            compression_raw_value = qty_dec * price
+            compression_value = compression_raw_value * tax_multiplier
+
+            compressed = {
+                "id": compressed_version.id,
+                "name": compressed_version.name,
+                "quantity": quantity,
+                "buy": buy,
+                "sell": sell,
+                "program_tax": program_tax,
+                "item_tax": item_tax,
+                "price_dencity_tax": price_dencity_tax,
+                "total_tax": total_tax,
+                "price_dencity": price_dencity,
+                "unit_value": price * tax_multiplier,
+                "raw_value": compression_raw_value,
+                "value": compression_value,
+                "is_buy_value": False,
+                "notes": [],
+            }
+            _append_if_truthy(
+                compressed["notes"],
+                note_price_dencity_tax(
+                    compressed_version.name, price_dencity, price_dencity_tax
+                ),
             )
-        price_dencity = price / compressed_version.volume
-
-        logger.debug("Getting price density for compressed variant")
-
-        price_dencity_tax = get_price_dencity_tax(
-            program,
-            price,
-            compressed_version.volume,
-            quantity,
-            is_ore(item_type.group.id),
-        )
-        program_tax = program.tax
-        item_tax = get_item_tax(program, item_type.id)
-        tax_multiplier = (100 - (program_tax + item_tax + price_dencity_tax)) / 100
-
-        logger.debug("Values: Calculating compression value for %s" % item_type.id)
-
-        compression_raw_value = quantity * price
-        compression_value = compression_raw_value * tax_multiplier
-
-        compressed = {
-            "id": compressed_version.id,
-            "name": compressed_version.name,
-            "quantity": quantity,
-            "buy": buy,
-            "sell": sell,
-            "program_tax": program_tax,
-            "item_tax": item_tax,
-            "price_dencity_tax": price_dencity_tax,
-            "total_tax": program_tax + item_tax + price_dencity_tax,
-            "price_dencity": price_dencity,
-            "unit_value": price * tax_multiplier,
-            "raw_value": compression_raw_value,
-            "value": compression_value,
-            "is_buy_value": False,
-            "notes": [],
-        }
-
-        compressed["notes"].append(
-            note_price_dencity_tax(
-                compressed_version.name, price_dencity, price_dencity_tax
+            _append_if_truthy(
+                compressed["notes"],
+                note_item_specific_tax(compressed_version.name, item_tax),
             )
-        )
-        compressed["notes"].append(
-            note_item_specific_tax(compressed_version.name, item_tax)
-        )
-    else:
+            compressed_enabled = True
+
+    if not compressed_enabled:
         compressed = {
             "value": False,
             "raw_value": False,
@@ -757,67 +899,36 @@ def get_item_values(item_type, item_prices, program):
             "unit_value": False,
         }
 
-    logger.debug("Values: Item compressed unit value is %s" % compressed["unit_value"])
-
-    # Get value for NPC price
+    # NPC VARIANT VALUES
+    npc_enabled = False
     if item_prices["npc_prices"]:
         quantity = item_prices["npc_prices"]["quantity"]
-        sell = float(item_prices["npc_prices"]["sell"])
-        buy = float(item_prices["npc_prices"]["buy"])
-        split = statistics.median([sell, buy])
+        qty_dec = Decimal(quantity)
+        npc_base = _to_decimal(item_prices["npc_prices"]["buy"])
+        price = npc_base
 
-        # Determine what price type we should use
-        if program.price_type == "Buy":
-            price = buy
-            logger.debug(
-                "Using price type '%s' with value %s" % (program.price_type, price)
-            )
-        elif program.price_type == "Sell":
-            price = sell
-            logger.debug(
-                "Using price type '%s' with value %s" % (program.price_type, price)
-            )
-        elif program.price_type == "Split":
-            price = split
-            logger.debug(
-                "Using price type '%s' with value %s" % (program.price_type, price)
-            )
-
-        volume = (
-            item_type.volume
-            if item_type.packaged_volume is None
-            else item_type.packaged_volume
+        volume = _effective_volume(item_type)
+        price_dencity = (price / volume) if volume > 0 else False
+        price_dencity_tax = _to_decimal(
+            get_price_dencity_tax(program, price, volume, quantity, item_is_ore)
         )
-        if volume > 0:
-            price_dencity = price / volume
-        else:
-            price_dencity = False
-        price_dencity_tax = get_price_dencity_tax(
-            program,
-            price,
-            volume,
-            quantity,
-            is_ore(item_type.group.id),
+        total_tax, tax_multiplier = _tax_multiplier(
+            program_tax, item_tax, price_dencity_tax
         )
-        program_tax = program.tax
-        item_tax = get_item_tax(program, item_type.id)
-        tax_multiplier = (100 - (program_tax + item_tax + price_dencity_tax)) / 100
 
-        logger.debug("Values: Calculating npc value for %s" % item_type)
-
-        type_raw_value = quantity * price
+        type_raw_value = qty_dec * price
         type_value = type_raw_value * tax_multiplier
 
         npc_item = {
             "id": item_type.id,
             "name": item_type.name,
             "quantity": quantity,
-            "buy": buy,
-            "sell": sell,
+            "buy": npc_base,
+            "sell": npc_base,
             "program_tax": program_tax,
             "item_tax": item_tax,
             "price_dencity_tax": price_dencity_tax,
-            "total_tax": program_tax + item_tax + price_dencity_tax,
+            "total_tax": total_tax,
             "price_dencity": price_dencity,
             "unit_value": price * tax_multiplier,
             "raw_value": type_raw_value,
@@ -825,15 +936,18 @@ def get_item_values(item_type, item_prices, program):
             "is_buy_value": False,
             "notes": [],
         }
-
-        npc_item["notes"].append(
-            note_price_dencity_tax(npc_item["name"], price_dencity, price_dencity_tax)
+        _append_if_truthy(
+            npc_item["notes"],
+            note_price_dencity_tax(npc_item["name"], price_dencity, price_dencity_tax),
         )
-        npc_item["notes"].append(note_item_specific_tax(item_type.name, item_tax))
-
+        _append_if_truthy(
+            npc_item["notes"],
+            note_item_specific_tax(item_type.name, item_tax),
+        )
+        npc_enabled = True
     else:
         npc_item = {
-            "unite_value": False,
+            "unit_value": False,
             "value": False,
             "total_tax": False,
             "raw_value": False,
@@ -841,8 +955,9 @@ def get_item_values(item_type, item_prices, program):
 
     # If there are no price variations at all for the item
     if not has_buy_price(item_prices):
-        item_prices["notes"].append(note_no_price_data(item_type.name))
-
+        if not item_prices.get("is_disallowed"):
+            item_prices["notes"].append(note_no_price_data(item_type.name))
+        raw_enabled = False
         raw_item = {
             "id": item_type.id,
             "name": item_type.name,
@@ -858,114 +973,92 @@ def get_item_values(item_type, item_prices, program):
             "raw_value": False,
             "value": False,
             "is_buy_value": False,
+            "notes": [],
         }
 
-    # Get the highest value of the used pricing methods
-    if not item_prices["npc_prices"]:
-        buy_value = max([raw_item["value"], refined["value"], compressed["value"]])
-
-        raw_value = max(
-            [raw_item["raw_value"], refined["raw_value"], compressed["raw_value"]]
-        )
-
-        unit_value = max(
-            [raw_item["unit_value"], refined["unit_value"], compressed["unit_value"]]
-        )
+    # Single winning variant selection
+    winner_kind = None
+    winner = None
+    if npc_enabled:
+        winner_kind = "npc"
+        winner = npc_item
     else:
-        buy_value = float(npc_item["value"])
-        raw_value = float(npc_item["raw_value"])
-        unit_value = float(npc_item["unit_value"])
+        candidates = []
+        if raw_enabled:
+            candidates.append(("normal", raw_item))
+        if refined_enabled:
+            candidates.append(("refined", refined))
+        if compressed_enabled:
+            candidates.append(("compressed", compressed))
+        if candidates:
+            winner_kind, winner = max(candidates, key=lambda c: c[1]["value"])
 
-    # Determine what value we will use for buy value
-    if buy_value == raw_item["value"]:
-        raw_item["is_buy_value"] = True
-        tax_value = raw_item["total_tax"]
+    if winner is not None:
+        winner["is_buy_value"] = True
+        buy_value = winner["value"]
+        raw_value = winner["raw_value"]
+        unit_value = winner["unit_value"]
+        tax_value = winner["total_tax"]
 
-        if item_prices["has_price_variants"]:
-            item_prices["notes"].append(note_raw_price_used(raw_item["name"]))
-
-        item_prices["notes"].append(
-            note_price_dencity_tax(
-                raw_item["name"],
-                raw_item["price_dencity"],
-                raw_item["price_dencity_tax"],
+        if winner_kind == "normal":
+            if item_prices["has_price_variants"]:
+                item_prices["notes"].append(note_raw_price_used(raw_item["name"]))
+            _append_if_truthy(
+                item_prices["notes"],
+                note_price_dencity_tax(
+                    raw_item["name"],
+                    raw_item["price_dencity"],
+                    raw_item["price_dencity_tax"],
+                ),
             )
-        )
-        item_prices["notes"].append(
-            note_item_specific_tax(raw_item["name"], raw_item["item_tax"])
-        )
-
-        logger.debug(
-            "Values: Best buy value with raw price for %s is %s ISK"
-            % (item_type, buy_value)
-        )
-
-    elif buy_value == npc_item["value"]:
-        npc_item["is_buy_value"] = True
-        tax_value = npc_item["total_tax"]
-
-        item_prices["notes"].append(note_npc_price(raw_item["name"]))
-
-        item_prices["notes"].append(
-            note_price_dencity_tax(
-                raw_item["name"],
-                raw_item["price_dencity"],
-                raw_item["price_dencity_tax"],
+            _append_if_truthy(
+                item_prices["notes"],
+                note_item_specific_tax(raw_item["name"], raw_item["item_tax"]),
             )
-        )
-
-        item_prices["notes"].append(
-            note_item_specific_tax(raw_item["name"], raw_item["item_tax"])
-        )
-
-        logger.debug(
-            "Values: Best buy value with NPC price for %s is %s ISK"
-            % (item_type, buy_value)
-        )
-
-    elif buy_value == refined["value"]:
-        refined["is_buy_value"] = True
-        tax_value = refined["total_tax"]
-
-        item_prices["notes"].append(note_refined_price_used(item_type.name))
-
-        for note in refined["notes"]:
-            item_prices["notes"].append(note)
-
-        item_prices["notes"].append(
-            note_item_specific_tax(item_type.name, refined["item_tax"])
-        )
-
-        logger.debug(
-            "Values: Best buy value with refined price for %s is %s ISK"
-            % (item_type, buy_value)
-        )
-
-    elif buy_value == compressed["value"]:
-        compressed["is_buy_value"] = True
-        tax_value = compressed["total_tax"]
-
-        item_prices["notes"].append(note_compressed_price_used(compressed["name"]))
-
-        item_prices["notes"].append(
-            note_price_dencity_tax(
-                compressed["name"],
-                compressed["price_dencity"],
-                compressed["price_dencity_tax"],
+        elif winner_kind == "npc":
+            item_prices["notes"].append(note_npc_price(npc_item["name"]))
+            _append_if_truthy(
+                item_prices["notes"],
+                note_price_dencity_tax(
+                    npc_item["name"],
+                    npc_item["price_dencity"],
+                    npc_item["price_dencity_tax"],
+                ),
             )
-        )
-        item_prices["notes"].append(
-            note_item_specific_tax(compressed["name"], compressed["item_tax"])
-        )
+            _append_if_truthy(
+                item_prices["notes"],
+                note_item_specific_tax(npc_item["name"], npc_item["item_tax"]),
+            )
+        elif winner_kind == "refined":
+            item_prices["notes"].append(note_refined_price_used(item_type.name))
+            for note in refined["notes"]:
+                _append_if_truthy(item_prices["notes"], note)
+            _append_if_truthy(
+                item_prices["notes"],
+                note_item_specific_tax(item_type.name, refined["item_tax"]),
+            )
+        elif winner_kind == "compressed":
+            item_prices["notes"].append(note_compressed_price_used(compressed["name"]))
+            _append_if_truthy(
+                item_prices["notes"],
+                note_price_dencity_tax(
+                    compressed["name"],
+                    compressed["price_dencity"],
+                    compressed["price_dencity_tax"],
+                ),
+            )
+            _append_if_truthy(
+                item_prices["notes"],
+                note_item_specific_tax(compressed["name"], compressed["item_tax"]),
+            )
+    else:
+        buy_value = Decimal("0")
+        raw_value = Decimal("0")
+        unit_value = Decimal("0")
+        tax_value = Decimal("0")
 
-        logger.debug(
-            "Values: Best buy value with compressed price for %s is %s ISK"
-            % (item_type, buy_value)
-        )
-
-    # Final values for this item
     values = {
-        "name": item_type,
+        "name": item_type.name,
         "quantity": item_prices["quantity"],
         "normal": raw_item,
         "refined": refined,
@@ -985,178 +1078,118 @@ def get_item_values(item_type, item_prices, program):
 
 
 def get_item_buy_value(buyback_data, program, donation):
-    total_all_items = 0
-    total_hauling_cost = 0
-    contract_net_total = False
-    total_donation = False
-    tota_all_items_raw = 0
-    total_volume = 0
+    total_all_items = Decimal("0")
+    total_all_items_raw = Decimal("0")
+    total_hauling_cost = Decimal("0")
+    total_volume = Decimal("0")
 
-    # Get a grand total value of all buy prices
+    hauling_cost_per_m3 = _to_decimal(program.hauling_fuel_cost or 0)
+
     for item in buyback_data:
-        tota_all_items_raw += item["item_values"]["raw_value"]
-        total_all_items += item["item_values"]["buy_value"]
+        total_all_items_raw += _to_decimal(item["item_values"]["raw_value"])
+        total_all_items += _to_decimal(item["item_values"]["buy_value"])
 
-    logger.debug(
-        "Final: Total buy value for all items before expenses is %s ISK"
-        % total_all_items
-    )
+        if item["type_data"] and has_buy_price(item["item_prices"]):
+            item_volume = _effective_volume(item["type_data"])
+            compression_prices = item["item_prices"].get("compression_prices")
+            if compression_prices and (
+                program.use_compressed_value
+                or program.compression_price_dencity_modifier
+            ):
+                compressed_version = _get_compressed_type(compression_prices)
+                compressed_vol = _effective_volume(compressed_version)
+                if compressed_vol > 0:
+                    item_volume = compressed_vol
 
-    if donation > 0:
-        total_donation = total_all_items * (donation / 100)
+            quantity = _to_decimal(item["item_values"]["quantity"])
+            line_volume = item_volume * quantity
+            total_volume += line_volume
 
-        logger.debug(
-            "Seller will donate %s a total of %s ISK" % (donation, total_donation)
-        )
+            if hauling_cost_per_m3 > 0:
+                total_hauling_cost += line_volume * hauling_cost_per_m3
 
-    # Calculate hauling expenses
-    if program.hauling_fuel_cost > 0:
-        for item in buyback_data:
-            if has_buy_price(item["item_prices"]):
-                # Check if compressed price is used. If yes we will use compression price density. If not we will use raw price density.
-                if (
-                    item["item_prices"]["compression_prices"]
-                    and program.use_compressed_value
-                ) or (
-                    program.compression_price_dencity_modifier
-                    and is_ore(item["type_data"].group.id)
-                ):
-                    compressed_version = ItemType.objects.filter(
-                        id=item["item_prices"]["compression_prices"]["id"]
-                    ).first()
-
-                    item_volume = compressed_version.volume
-
-                    logger.debug(
-                        "Fuel Cost: Compression price model in TRUE. Checking fuel cost for %s based on %s volume of %s"
-                        % (item["type_data"], compressed_version.name, item_volume)
-                    )
-
-                else:
-                    logger.debug(
-                        "Fuel Cost: Compression price model is FALSE. Checking fuel cost for %s based on raw volume"
-                        % (item["type_data"])
-                    )
-
-                    item_volume = (
-                        item["type_data"].volume
-                        if item["type_data"].packaged_volume is None
-                        else item["type_data"].packaged_volume
-                    )
-
-                quantity = item["item_values"]["quantity"]
-                hauling_cost = item_volume * program.hauling_fuel_cost * quantity
-
-                logger.debug(
-                    "Fuel Cost: Fuel cost for %s pcs of %s with volume of %s is %s."
-                    % (quantity, item["type_data"], item_volume, hauling_cost)
-                )
-
-                total_hauling_cost += hauling_cost
-                total_volume += item_volume * quantity
-
-                logger.debug(
-                    "Final: Hauling cost %s m³ of %s is %s ISK"
-                    % (
-                        item["item_values"]["quantity"],
-                        item["type_data"],
-                        hauling_cost,
-                    )
-                )
-
-        logger.debug(
-            "Final: Total hauling cost for whole contract is %s ISK"
-            % total_hauling_cost
-        )
+    if donation and donation > 0:
+        total_donation = total_all_items * (_to_decimal(donation) / Decimal("100"))
+    else:
+        total_donation = Decimal("0")
 
     contract_net_total = total_all_items - total_hauling_cost - total_donation
 
-    logger.debug("Final: Net total after expenses is %s ISK" % contract_net_total)
-
-    contract_net_prices = {
-        "total_all_items_raw": tota_all_items_raw,
+    return {
+        "total_all_items_raw": total_all_items_raw,
         "total_all_items": total_all_items,
-        "total_tax_amount": tota_all_items_raw - total_all_items,
+        "total_tax_amount": total_all_items_raw - total_all_items,
         "total_donation_amount": total_donation,
-        "hauling_cost": program.hauling_fuel_cost,
+        "hauling_cost": hauling_cost_per_m3,
         "total_hauling_cost": total_hauling_cost,
         "contract_net_total": contract_net_total,
         "contract_total_volume": total_volume,
     }
 
-    return contract_net_prices
-
 
 def item_missing(item_name, quantity):
-    values = {
+    return {
         "name": item_name,
         "quantity": quantity,
         "normal": False,
         "refined": False,
         "compressed": False,
+        "npc": False,
         "type_value": False,
         "material_value": False,
         "compression_value": False,
+        "npc_value": False,
         "unit_value": False,
         "raw_value": False,
+        "tax_value": False,
         "buy_value": False,
     }
-
-    return values
 
 
 def get_tracking_number(
     user, program, form_donation, buyback_data, contract_price_data, additional_notes
 ):
-    try:
-        last_id = Tracking.objects.last().id
-    except AttributeError:
-        last_id = 0
-
     tracking_number = (
-        BUYBACKPROGRAM_TRACKING_PREFILL
-        + "-"
-        + str(last_id)
-        + "-"
-        + uuid.uuid4().hex[:6].upper()
+        f"{app_settings.get_tracking_prefill()}-{uuid.uuid4().hex[:8].upper()}"
     )
 
     logger.debug(
-        "Contract net total for tracking %s is %s"
-        % (tracking_number, contract_price_data["contract_net_total"])
+        "Contract net total for tracking %s is %s",
+        tracking_number,
+        contract_price_data["contract_net_total"],
     )
 
     tracking = Tracking(
         program=program,
         issuer_user=user,
-        value=contract_price_data["total_all_items_raw"],
-        taxes=contract_price_data["total_tax_amount"],
-        hauling_cost=contract_price_data["total_hauling_cost"],
-        donation=contract_price_data["total_donation_amount"],
-        net_price=contract_price_data["contract_net_total"],
+        value=_to_decimal(contract_price_data["total_all_items_raw"]),
+        taxes=_to_decimal(contract_price_data["total_tax_amount"]),
+        hauling_cost=_to_decimal(contract_price_data["total_hauling_cost"]),
+        donation=_to_decimal(contract_price_data["total_donation_amount"]),
+        net_price=_to_decimal(contract_price_data["contract_net_total"]),
         tracking_number=tracking_number,
         created_at=timezone.now(),
-        additional_notes=additional_notes,
+        additional_notes=additional_notes or "",
     )
-
     tracking.save()
 
     objs = []
-
     for item in buyback_data:
-        if item["type_data"]:
-            tracking_item = TrackingItem(
-                tracking=tracking,
-                eve_type=item["type_data"],
-                buy_value=item["item_values"]["unit_value"],
-                quantity=item["item_values"]["quantity"],
+        if item["type_data"] and has_buy_price(item["item_prices"]):
+            objs.append(
+                TrackingItem(
+                    tracking=tracking,
+                    eve_type=item["type_data"],
+                    buy_value=_to_decimal(item["item_values"]["unit_value"]),
+                    quantity=item["item_values"]["quantity"],
+                )
             )
 
-            objs.append(tracking_item)
-    try:
-        TrackingItem.objects.bulk_create(objs)
-        logger.debug("Succesfully created items for tracking %s" % tracking_number)
-    except Error as e:
-        logger.error("Error creating tracking items: %s" % e)
+    if objs:
+        try:
+            TrackingItem.objects.bulk_create(objs)
+            logger.debug("Successfully created items for tracking %s", tracking_number)
+        except Error as exc:
+            logger.error("Error creating tracking items: %s", exc)
 
     return tracking

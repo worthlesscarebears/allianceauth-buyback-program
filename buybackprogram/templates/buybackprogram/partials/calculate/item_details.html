@@ -6,14 +6,14 @@
 <table id="value" class="table table-hover no-footer w-100">
             <thead>
                 <tr>
-                    <th>{% trans "Name" %} <i class="fas-regular fas-circle-question"></i><i class="fas fa-light fa-question" title="{% help 'name' %}"></i></th>
-                    <th>{% trans "Quantity" %} <i class="fas-regular fas-circle-question"></i><i class="fas fa-light fa-question" title="{% help 'quantity' %}"></i></th>
-                    <th>{{price_source}} Buy / Sell <i class="fas-regular fas-circle-question"></i><i class="fas fa-light fa-question" title="{% help 'price_source' %}"></i></th>
-                    <th>{% trans "Base Price" %} <i class="fas-regular fas-circle-question"></i><i class="fas fa-light fa-question" title="{% help 'base_price' %}"></i></th>
-                    <th>{% trans "Our Taxes" %} <i class="fas-regular fas-circle-question"></i><i class="fas fa-light fa-question" title="{% help 'taxes' %}"></i></th>
-                    <th>{% trans "Our Price" %} <i class="fas-regular fas-circle-question"></i><i class="fas fa-light fa-question" title="{% help 'price' %}"></i></th>
-                    <th>{% trans "Row Total" %} <i class="fas-regular fas-circle-question"></i><i class="fas fa-light fa-question" title="{% help 'total' %}"></i></th>
-                    <th>{% trans "Notes" %} <i class="fas-regular fas-circle-question"></i><i class="fas fa-light fa-question" title="{% help 'notes' %}"></i></th>
+                    <th>{% trans "Name" %} <i class="fas fa-question-circle" title="{% help 'name' %}"></i></th>
+                    <th>{% trans "Quantity" %} <i class="fas fa-question-circle" title="{% help 'quantity' %}"></i></th>
+                    <th>{{price_source}} Buy / Sell <i class="fas fa-question-circle" title="{% help 'price_source' %}"></i></th>
+                    <th>{% trans "Base Price" %} <i class="fas fa-question-circle" title="{% help 'base_price' %}"></i></th>
+                    <th>{% trans "Our Taxes" %} <i class="fas fa-question-circle" title="{% help 'taxes' %}"></i></th>
+                    <th>{% trans "Our Price" %} <i class="fas fa-question-circle" title="{% help 'price' %}"></i></th>
+                    <th>{% trans "Row Total" %} <i class="fas fa-question-circle" title="{% help 'total' %}"></i></th>
+                    <th>{% trans "Notes" %} <i class="fas fa-question-circle" title="{% help 'notes' %}"></i></th>
                 </tr>
             </thead>
             <tbody>
@@ -21,37 +21,43 @@
                         <tr>
                             <td>
                                 {% if item.type_data %}
-                                    <img class="item-icon" src="https://image.eveonline.com/Type/{{item.type_data.id}}_64.png" />
+                                    <img class="item-icon" src="https://images.evetech.net/types/{{item.type_data.id}}/icon?size=64" />
                                 {% else %}
                                     <img class="item-icon" src="{% static 'buybackprogram/images/help.png' %}" />
                                 {% endif %}
-
-
 
                             <b>{{ item.item_values.name }}</b>
 
                             </td>
                             <td>{{ item.item_values.quantity|intcomma }}</td>
-                            <td>{{ item.item_prices.type_prices.buy|custom_number_format:2}} / {{ item.item_prices.type_prices.sell|custom_number_format:2|price }}</td>
+                            <td>
+                                {% if item.item_prices.type_prices %}
+                                    {{ item.item_prices.type_prices.buy|custom_number_format:2 }} / {{ item.item_prices.type_prices.sell|custom_number_format:2|price }}
+                                {% else %}
+                                    -
+                                {% endif %}
+                            </td>
                             <td>{{ item.item_values.raw_value|custom_number_format:2|price }}</td>
                             <td>{{ item.item_values.tax_value|custom_number_format:2|tax }}</td>
                             <td>{{ item.item_values.unit_value|custom_number_format:2|price }}</td>
                             <td>{{ item.item_values.buy_value|custom_number_format:2|price }}</td>
                             <td>
-                                {% for note in item.item_prices.notes%}
-                                    <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                {% for note in item.item_prices.notes %}
+                                    {% if note %}
+                                        <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                    {% endif %}
                                 {% endfor %}
                             </td>
                         </tr>
 
                         {% if item.item_values.normal.value and item.item_prices.has_price_variants %}
                             <tr class="no-border">
-                                <td colspan="8" data-bs-toggle="collapse" href="#{{ item.item_values.normal.id }}-raw" class="accordion-toggle">
+                                <td colspan="8" data-bs-toggle="collapse" data-bs-target="#item-{{ item.type_data.id }}-raw" class="accordion-toggle">
                                     <i style="padding-left: 10px;" class="fas fa-angle-down"></i> {% trans "Raw" %}
                                 </td>
                             </tr>
 
-                            <tr class="collapse no-border" id="{{ item.item_values.normal.id }}-raw">
+                            <tr class="collapse no-border" id="item-{{ item.type_data.id }}-raw">
                                 <td style="padding-left: 30px;">{{ item.item_values.name }}</td>
                                 <td>{{ item.item_values.quantity|intcomma }}</td>
                                 <td>{{ item.item_prices.type_prices.buy|custom_number_format:2 }} / {{ item.item_prices.type_prices.sell|custom_number_format:2|price }}</td>
@@ -61,7 +67,9 @@
                                 <td class="buy-value-{{item.item_values.normal.is_buy_value}}">{{ item.item_values.normal.value|custom_number_format:2|price }}</td>
                                 <td>
                                     {% for note in item.item_values.normal.notes %}
-                                        <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                        {% if note %}
+                                            <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                        {% endif %}
                                     {% endfor %}
                                 </td>
                             </tr>
@@ -69,12 +77,12 @@
 
                         {% if item.item_values.npc.value %}
                             <tr class="no-border">
-                                <td colspan="8" data-bs-toggle="collapse" href="#{{ item.item_values.normal.id }}-npc" class="accordion-toggle">
+                                <td colspan="8" data-bs-toggle="collapse" data-bs-target="#item-{{ item.type_data.id }}-npc" class="accordion-toggle">
                                     <i style="padding-left: 10px;" class="fas fa-angle-down"></i> {% trans "NPC buy order" %}
                                 </td>
                             </tr>
 
-                            <tr class="collapse no-border" id="{{ item.item_values.normal.id }}-npc">
+                            <tr class="collapse no-border" id="item-{{ item.type_data.id }}-npc">
                                 <td style="padding-left: 30px;">{{item.item_values.npc.name}}</td>
                                 <td>{{item.item_values.npc.quantity|intcomma}}</td>
                                 <td>{{item.item_values.npc.buy|custom_number_format:2}} / {{item.item_values.npc.sell|custom_number_format:2|price}}</td>
@@ -83,8 +91,10 @@
                                 <td>{{item.item_values.npc.unit_value|custom_number_format:2|price}}</td>
                                 <td class="buy-value-{{item.item_values.npc.is_buy_value}}">{{item.item_values.npc.value|custom_number_format:2|price}}</td>
                                 <td>
-                                    {% for note in item.item_values.npc.notes%}
-                                        <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                    {% for note in item.item_values.npc.notes %}
+                                        {% if note %}
+                                            <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                        {% endif %}
                                     {% endfor %}
                                 </td>
                             </tr>
@@ -92,12 +102,12 @@
 
                         {% if item.item_values.compressed.value %}
                             <tr class="no-border">
-                                <td colspan="8" data-bs-toggle="collapse" href="#{{ item.item_values.normal.id }}-compressed" class="accordion-toggle">
+                                <td colspan="8" data-bs-toggle="collapse" data-bs-target="#item-{{ item.type_data.id }}-compressed" class="accordion-toggle">
                                     <i style="padding-left: 10px;" class="fas fa-angle-down"></i> {% trans "Compressed" %}
                                 </td>
                             </tr>
 
-                            <tr class="collapse no-border" id="{{ item.item_values.normal.id }}-compressed">
+                            <tr class="collapse no-border" id="item-{{ item.type_data.id }}-compressed">
                                 <td style="padding-left: 30px;">{{item.item_values.compressed.name}}</td>
                                 <td>{{item.item_values.compressed.quantity|intcomma}}</td>
                                 <td>{{item.item_values.compressed.buy|custom_number_format:2}} / {{item.item_values.compressed.sell|custom_number_format:2|price}}</td>
@@ -106,8 +116,10 @@
                                 <td>{{item.item_values.compressed.unit_value|custom_number_format:2|price}}</td>
                                 <td class="buy-value-{{item.item_values.compressed.is_buy_value}}">{{item.item_values.compressed.value|custom_number_format:2|price}}</td>
                                 <td>
-                                    {% for note in item.item_values.compressed.notes%}
-                                        <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                    {% for note in item.item_values.compressed.notes %}
+                                        {% if note %}
+                                            <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                        {% endif %}
                                     {% endfor %}
                                 </td>
                             </tr>
@@ -115,13 +127,13 @@
 
                         {% if item.item_values.refined.value %}
                             <tr class="no-border">
-                                <td colspan="8" data-bs-toggle="collapse" href="{% for x in item.item_values.refined.materials %}#{{ item.item_values.normal.id }}-refined{{ forloop.counter }}{% if not forloop.last %}, {% endif %} {% endfor %},#{{ item.item_values.normal.id }}-refined-total" class="accordion-toggle">
+                                <td colspan="8" data-bs-toggle="collapse" data-bs-target=".item-{{ item.type_data.id }}-refined" class="accordion-toggle">
                                    <i style="padding-left: 10px;" class="fas fa-angle-down "> </i> {% trans "Refined" %}
                                 </td>
                             </tr>
 
                             {% for material in item.item_values.refined.materials %}
-                                <tr class="collapse no-border" id="{{ item.item_values.normal.id }}-refined{{ forloop.counter }}">
+                                <tr class="collapse no-border item-{{ item.type_data.id }}-refined" id="item-{{ item.type_data.id }}-refined{{ forloop.counter }}">
                                     <td style="padding-left: 30px;">{{material.name}}</td>
                                     <td>{{material.quantity|floatformat:2}}</td>
                                     <td>{{material.buy|custom_number_format:2}} / {{material.sell|custom_number_format:2|price}}</td>
@@ -130,13 +142,15 @@
                                     <td>{{material.unit_value|custom_number_format:2|price}}</td>
                                     <td>{{material.value|custom_number_format:2|price}}</td>
                                     <td>
-                                    {% for note in material.notes%}
-                                        <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                    {% for note in material.notes %}
+                                        {% if note %}
+                                            <i style="color: {{note.color}};" class="fas {{note.icon}}" title="{{note.message}}"></i>
+                                        {% endif %}
                                     {% endfor %}
                                 </td>
                                 </tr>
                             {% endfor %}
-                            <tr class="collapse no-border" id="{{ item.item_values.normal.id }}-refined-total">
+                            <tr class="collapse no-border item-{{ item.type_data.id }}-refined" id="item-{{ item.type_data.id }}-refined-total">
                                 <td colspan="3" style="padding-left: 30px;border-top:1px dotted grey;">{% trans "Total value" %} <i>@ {{program.refining_rate}} refining rate</i></td>
                                 <td style="border-top:1px dotted grey;">{{item.item_values.refined.raw_value|custom_number_format:2|price}}</td>
                                 <td style="border-top:1px dotted grey;">{{item.item_values.refined.total_tax|custom_number_format:2|tax}}</td>

@@ -11,40 +11,40 @@
 
 {% if buyback_data %}
 <div class="card text-white bg-success">
-  <div class="card-header">{% trans "Calculation Succesfull" %}</div>
+  <div class="card-header">{% trans "Calculation Successful" %}</div>
   <div class="card-body">
     {% include "buybackprogram/partials/calculate/calculation_success.html" %}
   </div>
 </div>
 
 <div class="card" style="margin-top:10px;">
-  <div class="card-header"><h5>{% trans "Accepted location(s)" %} <i class="fas fa-light fa-question" title="{% help 'accepted_locations' %}"></i></h5></div>
+  <div class="card-header"><h5>{% trans "Accepted location(s)" %} <i class="fas fa-question-circle" title="{% help 'accepted_locations' %}"></i></h5></div>
   <div class="card-body">
     {% include "buybackprogram/partials/calculate/accepted_locations.html" %}
   </div>
 </div>
 
 <div class="card" style="margin-top:10px;">
-  <div class="card-header"><h5>{% trans "Contact Settings" %} <i class="fas fa-light fa-question" title="{% help 'contract_settings' %}"></i></h5></div>
+  <div class="card-header"><h5>{% trans "Contract Settings" %} <i class="fas fa-question-circle" title="{% help 'contract_settings' %}"></i></h5></div>
   <div class="card-body">
     {% include "buybackprogram/partials/calculate/contract_settings.html" %}
   </div>
 </div>
 
 <div class="card" style="margin-top:10px;">
-  <div class="card-header"><h5>{% trans "Invoice" %} <i class="fas fa-light fa-question" title="{% help 'invoice' %}"></i></h5></div>
+  <div class="card-header"><h5>{% trans "Invoice" %} <i class="fas fa-question-circle" title="{% help 'invoice' %}"></i></h5></div>
   <div class="card-body">
     {% include "buybackprogram/partials/calculate/invoice.html" %}
   </div>
 </div>
 
 <div class="card" style="margin-top:10px;">
-  <div class="card-header"><h5>{% trans "Item Details" %} <i class="fas fa-light fa-question" title="{% help 'item_details' %}"></i></h5></div>
+  <div class="card-header"><h5>{% trans "Item Details" %} <i class="fas fa-question-circle" title="{% help 'item_details' %}"></i></h5></div>
   <div class="card-body">
     {% include "buybackprogram/partials/calculate/item_details.html" %}
   </div>
 </div>
-    {% endif %}
+{% endif %}
 
 <div class="card" style="margin-top:10px;">
     <h5 class="card-header">{% trans "Contract calculator" %}</h5>
@@ -53,7 +53,7 @@
             {% csrf_token %}
             {% bootstrap_form form %}
             <button type="submit" class="btn btn-primary">{% trans "Calculate" %}</button>
-            </form>
+        </form>
     </div>
     <div class="card-footer text-muted" >
         <b>{% trans "Selected Program:" %} </b>{% if program.name %}{{program.name}},{% endif %} managed by {% if program.is_corporation %}{{ program.owner.corporation }}{% else %}{{ program.owner.character.character }}{% endif %}
@@ -67,12 +67,12 @@
 document.querySelectorAll('button[data-type="copy"]')
   .forEach(function(button){
       button.addEventListener('click', function(){
-      let email = this.parentNode.parentNode
-        .querySelector('td[data-type="copy_value"]')
-        .innerText;
+      let cell = this.parentNode.parentNode
+        .querySelector('td[data-type="copy_value"]');
+      let copyText = cell.dataset.copy || cell.innerText;
 
       let tmp = document.createElement('textarea');
-          tmp.value = email;
+          tmp.value = copyText;
           tmp.setAttribute('readonly', '');
           tmp.style.position = 'absolute';
           tmp.style.left = '-9999px';
@@ -80,7 +80,7 @@ document.querySelectorAll('button[data-type="copy"]')
           tmp.select();
           document.execCommand('copy');
           document.body.removeChild(tmp);
-          console.log(`${email} copied.`);
+          console.log(`${copyText} copied.`);
     });
 });
 </script>
