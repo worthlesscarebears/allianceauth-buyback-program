@@ -1,6 +1,7 @@
 """
 notifications helper
 """
+
 import requests
 
 from django.contrib.auth.models import User
@@ -25,9 +26,10 @@ def send_aa_discordbot_notification(user, message):
 
         contract = message["contract"]
         tracking = message["tracking"]
+        notes_val = str(message.get("notes") or "").strip() or "None"
 
         embed = Embed(
-            description=message["contract_items"],
+            description=message.get("contract_items", ""),
             title=message["title"],
             color=message["color"],
         )
@@ -47,13 +49,15 @@ def send_aa_discordbot_notification(user, message):
         )
         embed.add_field(
             name="Volume",
-            value=str(intcomma(int(contract.volume))) + " m3",
+            value=str(intcomma(int(contract.volume or 0))) + " m3",
             inline=True,
         )
         embed.add_field(
-            name="Value", value=str(intcomma(int(contract.price))) + " ISK", inline=True
+            name="Value",
+            value=str(intcomma(int(contract.price or 0))) + " ISK",
+            inline=True,
         )
-        embed.add_field(name="Notes", value=str(message["notes"]), inline=False)
+        embed.add_field(name="Notes", value=notes_val, inline=False)
 
         send_message(user_pk=user, embed=embed)
 
@@ -99,7 +103,7 @@ def send_user_notification(user: User, level: str, message: dict) -> None:
         + str(tracking.tracking_number)
         + "\n"
         + "Price #: "
-        + str(intcomma(int(contract.price)))
+        + str(intcomma(int(contract.price or 0)))
         + " ISK"
         + "\n"
     )
@@ -154,23 +158,22 @@ def send_user_notification(user: User, level: str, message: dict) -> None:
                     name="Tracking #", value=str(tracking.tracking_number), inline=True
                 )
             )
+            notes_val = str(message.get("notes") or "").strip() or "None"
             fields.append(
                 Embed.Field(
                     name="Volume",
-                    value=str(intcomma(int(contract.volume))) + " m3",
+                    value=str(intcomma(int(contract.volume or 0))) + " m3",
                     inline=True,
                 )
             )
             fields.append(
                 Embed.Field(
                     name="Value",
-                    value=str(intcomma(int(contract.price))) + " ISK",
+                    value=str(intcomma(int(contract.price or 0))) + " ISK",
                     inline=True,
                 )
             )
-            fields.append(
-                Embed.Field(name="Notes", value=str(message["notes"]), inline=False)
-            )
+            fields.append(Embed.Field(name="Notes", value=notes_val, inline=False))
 
             embed = Embed(
                 title=message["title"],
@@ -224,10 +227,11 @@ def send_message_to_discord_channel(
 
     contract = message["contract"]
     tracking = message["tracking"]
+    notes_val = str(message.get("notes") or "").strip() or "None"
 
     data["embeds"] = [
         {
-            "description": message["contract_items"],
+            "description": message.get("contract_items", ""),
             "title": message["title"],
             "color": message["color"],
             "fields": [
@@ -258,25 +262,24 @@ def send_message_to_discord_channel(
                 },
                 {
                     "name": "Volume",
-                    "value": str(intcomma(int(contract.volume))) + " m3",
+                    "value": str(intcomma(int(contract.volume or 0))) + " m3",
                     "inline": True,
                 },
                 {
                     "name": "Value",
-                    "value": str(intcomma(int(contract.price))) + " ISK",
+                    "value": str(intcomma(int(contract.price or 0))) + " ISK",
                     "inline": True,
                 },
-                {"name": "Notes", "value": str(message["notes"]), "inline": False},
+                {"name": "Notes", "value": notes_val, "inline": False},
             ],
         }
     ]
 
-    result = requests.post(url, json=data)
-
     try:
+        result = requests.post(url, json=data, timeout=15)
         result.raise_for_status()
-    except requests.exceptions.HTTPError as err:
-        logger.error(err)
+    except requests.RequestException as err:
+        logger.error("Failed to send Discord webhook notification: %s", err)
     else:
         logger.debug(
             "Payload delivered successfully, code {}.".format(result.status_code)

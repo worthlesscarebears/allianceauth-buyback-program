@@ -6,6 +6,7 @@ from django.contrib.humanize.templatetags.humanize import intcomma
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import Error, models
+from django.db.models import Q, Sum
 from django.utils.translation import gettext as _
 from esi.errors import TokenExpiredError, TokenInvalidError
 from esi.models import Token
@@ -32,6 +33,14 @@ from .decorators import fetch_token_for_owner
 from .providers import esi
 
 logger = get_extension_logger(__name__)
+
+TERMINAL_CONTRACT_STATUSES = {
+    "finished",
+    "rejected",
+    "cancelled",
+    "deleted",
+    "failed",
+}
 
 
 def get_sentinel_user():
@@ -67,12 +76,16 @@ class Owner(models.Model):
     ERROR_NONE = 0
     ERROR_TOKEN_INVALID = 1
     ERROR_TOKEN_EXPIRED = 2
+    ERROR_NO_CHARACTER = 3
+    ERROR_INSUFFICIENT_PERMISSIONS = 4
     ERROR_ESI_UNAVAILABLE = 5
 
     ERRORS_LIST = [
         (ERROR_NONE, "No error"),
         (ERROR_TOKEN_INVALID, "Invalid token"),
         (ERROR_TOKEN_EXPIRED, "Expired token"),
+        (ERROR_NO_CHARACTER, "No character configured"),
+        (ERROR_INSUFFICIENT_PERMISSIONS, "Insufficient permissions"),
         (ERROR_ESI_UNAVAILABLE, "ESI API is currently unavailable"),
     ]
 
@@ -124,12 +137,25 @@ class Owner(models.Model):
 
         # Merge all contracts into a single list
         all_contracts = contracts + corporation_contracts
-        tracked_contrats = list()
+        tracked_contract_ids = set()
 
         logger.debug("Total contracts received: %s" % len(all_contracts))
 
-        # Get all tracking objects from the database
-        tracking_numbers = Tracking.objects.all()
+        # Get open tracking objects for this owner from the database
+        tracking_numbers = (
+            Tracking.objects.filter(program__owner=self)
+            .filter(
+                Q(contract__isnull=True)
+                | ~Q(contract__status__in=TERMINAL_CONTRACT_STATUSES)
+            )
+            .select_related(
+                "program",
+                "program__owner",
+                "program__owner__user",
+                "contract",
+                "issuer_user",
+            )
+        )
 
         logger.debug("Got %s tracking numbers from database" % len(tracking_numbers))
 
@@ -139,8 +165,9 @@ class Owner(models.Model):
             if tracking.program:
                 # Start checking if we find any matches from our ESI contracts
                 for contract, contract_is_corporation in all_contracts:
+                    contract_title = contract.title or ""
                     # Only get contracts with the correct prefill ticker
-                    if tracking.tracking_number in contract.title:
+                    if tracking.tracking_number in contract_title:
                         self._process_contract(
                             contract=contract,
                             contract_is_corporation=contract_is_corporation,
@@ -148,9 +175,9 @@ class Owner(models.Model):
                             token=token,
                         )
 
-                        tracked_contrats.append(contract)
+                        tracked_contract_ids.add(contract.contract_id)
 
-                        break  # If we have found a match from our ESI contracts wi will stop looping on the contract
+                        break  # If we have found a match from our ESI contracts we will stop looping on the contract
 
         # Check for possible scam contracts that are pretending to be buyback contracts
 
@@ -161,7 +188,7 @@ class Owner(models.Model):
             untracked_contracts = [
                 (contract, is_corp)
                 for contract, is_corp in all_contracts
-                if contract not in tracked_contrats
+                if contract.contract_id not in tracked_contract_ids
             ]
 
             logger.debug(
@@ -169,18 +196,42 @@ class Owner(models.Model):
                 % (len(untracked_contracts), len(all_contracts))
             )
 
+            owner_tracking_numbers = None
+
             for contract, contract_is_corporation in untracked_contracts:
-                if BUYBACKPROGRAM_TRACKING_PREFILL in contract.title:
-                    try:
-                        tracking = Tracking.objects.get(
-                            tracking_number__contains=contract.title
+                if contract.contract_id in tracked_contract_ids:
+                    continue
+
+                contract_title = contract.title or ""
+                if (
+                    BUYBACKPROGRAM_TRACKING_PREFILL
+                    and BUYBACKPROGRAM_TRACKING_PREFILL in contract_title
+                ):
+                    if owner_tracking_numbers is None:
+                        owner_tracking_numbers = list(
+                            Tracking.objects.filter(program__owner=self).values_list(
+                                "tracking_number", flat=True
+                            )
                         )
+
+                    is_already_tracked = (
+                        Contract.objects.filter(
+                            contract_id=contract.contract_id, no_tracking=False
+                        ).exists()
+                        or Tracking.objects.filter(
+                            contract__contract_id=contract.contract_id
+                        ).exists()
+                        or any(
+                            tn and tn in contract_title for tn in owner_tracking_numbers
+                        )
+                    )
+
+                    if is_already_tracked:
                         logger.debug(
                             "Contract %s already tracked, passing"
                             % contract.contract_id
                         )
-
-                    except Tracking.DoesNotExist:
+                    else:
                         logger.debug(
                             "Contract %s is not tracked, starting updates"
                             % contract.contract_id
@@ -191,6 +242,7 @@ class Owner(models.Model):
                             contract_is_corporation=contract_is_corporation,
                             token=token,
                         )
+                        tracked_contract_ids.add(contract.contract_id)
         else:
             logger.debug(
                 "Track prefill contracts is set to %s, passing prefill contract checks"
@@ -217,13 +269,14 @@ class Owner(models.Model):
                 "No matching contracts stored for %s in database, new contract."
                 % contract.contract_id
             )
-            old_contract = Contract.objects.none()
-            old_contract.status = False
+            old_contract = None
+
+        old_status = old_contract.status if old_contract else None
 
         logger.debug("User has token: %s" % contract.start_location_id)
 
         # If we have found a contract from database that is not yet finished
-        if old_contract.status not in ["finished", "rejected"]:
+        if old_status not in TERMINAL_CONTRACT_STATUSES:
             logger.debug(
                 "Contract %s status is still pending, starting updates"
                 % contract.contract_id
@@ -251,10 +304,10 @@ class Owner(models.Model):
                     "issuer_id": contract.issuer_id,
                     "start_location_id": contract.start_location_id,
                     "location_name": contract_location_name,
-                    "price": contract.price,
+                    "price": contract.price or 0,
                     "status": contract.status,
-                    "title": contract.title,
-                    "volume": contract.volume,
+                    "title": contract.title or "",
+                    "volume": contract.volume or 0,
                     "no_tracking": False,
                 },
             )
@@ -333,16 +386,33 @@ class Owner(models.Model):
 
                 logger.debug("Got corporations for contract owner: %s" % corporations)
 
+                has_requested_items = any(
+                    not getattr(item, "is_included", True) for item in contract_items
+                )
+                included_items = [
+                    item
+                    for item in contract_items
+                    if getattr(item, "is_included", True)
+                ]
+                item_types = ItemType.objects.in_bulk(
+                    [item.type_id for item in included_items]
+                )
+
                 objs = []
                 items = []
 
                 # Prepare objects for bulk create
-                for item in contract_items:
-                    cont = Contract.objects.get(contract_id=contract.contract_id)
-                    itm = ItemType.objects.get(id=item.type_id)
+                for item in included_items:
+                    itm = item_types.get(item.type_id)
+                    if itm is None:
+                        logger.warning(
+                            "Unknown ItemType id %s in contract %s, skipping"
+                            % (item.type_id, contract.contract_id)
+                        )
+                        continue
 
                     contract_item = ContractItem(
-                        contract=cont,
+                        contract=obj,
                         eve_type=itm,
                         quantity=item.quantity,
                     )
@@ -365,7 +435,11 @@ class Owner(models.Model):
 
                 # Check and see if any notifications/warnings should be set on the contract
                 self._set_contract_notifications(
-                    tracking, obj, corporations, tracking.program
+                    tracking,
+                    obj,
+                    corporations,
+                    tracking.program,
+                    has_requested_items=has_requested_items,
                 )
 
                 # Notifications for users who have the notifications enabled
@@ -388,29 +462,23 @@ class Owner(models.Model):
 
                 logger.debug("Contract contains %s" % "\n".join(items))
 
-                # Check if the program wants to display the item list
-                if tracking.program.discord_show_item_list:
-                    contract_item_list = "\n".join(items)
-                else:
-                    contract_item_list = ""
-
                 contract_url = (
                     get_site_url()
                     + "/buybackprogram/tracking/"
                     + tracking.tracking_number
                 )
 
-                # Limit contract items to fit into embed limitations
-                if (
-                    len(contract_item_list) > 2000
-                    or not tracking.program.discord_show_item_list
-                ):
-                    contract_item_list = (
-                        contract_item_list
-                        + "\n[See all contract items ...]("
-                        + contract_url
-                        + ")"
-                    )
+                # Check if the program wants to display the item list
+                if tracking.program.discord_show_item_list:
+                    contract_item_list = "\n".join(items)
+                    # Limit contract items to fit into embed limitations
+                    if len(contract_item_list) > 1900:
+                        contract_item_list = (
+                            contract_item_list[:1900].rsplit("\n", 1)[0]
+                            + f"\n[See all contract items ...]({contract_url})"
+                        )
+                else:
+                    contract_item_list = f"[See all contract items ...]({contract_url})"
 
                 user_message = {
                     "contract": obj,
@@ -462,7 +530,7 @@ class Owner(models.Model):
                 )
 
             # Check if the contract status has changed from ongoing to finished.
-            if old_contract.status == "outstanding" and obj.status in [
+            if old_status == "outstanding" and obj.status in [
                 "finished",
                 "rejected",
             ]:
@@ -472,7 +540,9 @@ class Owner(models.Model):
                 )
 
                 # Get notification settings for the contract issuer
-                user_settings = UserSettings.objects.get(user=tracking.issuer_user)
+                user_settings, _ = UserSettings.objects.get_or_create(
+                    user=tracking.issuer_user
+                )
 
                 # If user has not disabled notifications
                 if user_settings.disable_notifications is False:
@@ -480,6 +550,9 @@ class Owner(models.Model):
                         assigned_to = self.character.character.character_name
                     else:
                         assigned_to = self.character.character.corporation_name
+
+                    color = 0x5BC0DE
+                    level = "info"
 
                     # Check if the contract was accepted or rejected
                     if contract.status == "finished":
@@ -498,7 +571,6 @@ class Owner(models.Model):
                     )
 
                     notes = str()
-                    items = []
 
                     if notifications:
                         for note in notifications:
@@ -507,6 +579,7 @@ class Owner(models.Model):
 
                     user_message = {
                         "contract": obj,
+                        "contract_items": "",
                         "tracking": tracking,
                         "title": "Your buyback contract has been {0}".format(status),
                         "color": color,
@@ -554,13 +627,14 @@ class Owner(models.Model):
                 "No matching contracts stored for %s in database, new untracked contract."
                 % contract.contract_id
             )
-            old_contract = Contract.objects.none()
-            old_contract.status = False
+            old_contract = None
+
+        old_status = old_contract.status if old_contract else None
 
         logger.debug("User has token: %s" % contract.start_location_id)
 
         # If we have found a contract from database that is not yet finished
-        if old_contract.status not in ["finished", "rejected"]:
+        if old_status not in TERMINAL_CONTRACT_STATUSES:
             logger.debug(
                 "Untracked contract %s status is still pending, starting updates"
                 % contract.contract_id
@@ -588,10 +662,10 @@ class Owner(models.Model):
                     "issuer_id": contract.issuer_id,
                     "start_location_id": contract.start_location_id,
                     "location_name": contract_location_name,
-                    "price": contract.price,
+                    "price": contract.price or 0,
                     "status": contract.status,
-                    "title": contract.title,
-                    "volume": contract.volume,
+                    "title": contract.title or "",
+                    "volume": contract.volume or 0,
                     "no_tracking": True,
                 },
             )
@@ -644,15 +718,29 @@ class Owner(models.Model):
                     % (len(contract_items), contract.contract_id)
                 )
 
+                included_items = [
+                    item
+                    for item in contract_items
+                    if getattr(item, "is_included", True)
+                ]
+                item_types = ItemType.objects.in_bulk(
+                    [item.type_id for item in included_items]
+                )
+
                 objs = []
 
                 # Prepare objects for bulk create
-                for item in contract_items:
-                    cont = Contract.objects.get(contract_id=contract.contract_id)
-                    itm = ItemType.objects.get(id=item.type_id)
+                for item in included_items:
+                    itm = item_types.get(item.type_id)
+                    if itm is None:
+                        logger.warning(
+                            "Unknown ItemType id %s in contract %s, skipping"
+                            % (item.type_id, contract.contract_id)
+                        )
+                        continue
 
                     contract_item = ContractItem(
-                        contract=cont,
+                        contract=obj,
                         eve_type=itm,
                         quantity=item.quantity,
                     )
@@ -682,7 +770,7 @@ class Owner(models.Model):
                 )
 
             # Check if the contract status has changed from ongoing to finished.
-            if old_contract.status == "outstanding" and obj.status in [
+            if old_status == "outstanding" and obj.status in [
                 "finished",
                 "rejected",
             ]:
@@ -699,11 +787,15 @@ class Owner(models.Model):
 
     @fetch_token_for_owner(["esi-universe.read_structures.v1"])
     def _get_location_name(self, token: Token, structid) -> str:
+        if structid is None:
+            return "Unknown"
+
         # https://developers.eveonline.com/docs/guides/id-ranges/
-        if (
-            structid >= 60_000_000 and structid <= 69_999_999
-        ):  # likely to be NPC station
-            return NPCStation.objects.get(id=structid).name
+        if 60_000_000 <= structid <= 69_999_999:  # likely to be NPC station
+            try:
+                return NPCStation.objects.get(id=structid).name
+            except NPCStation.DoesNotExist:
+                return "Unknown"
 
         operation = esi.client.Universe.GetUniverseStructuresStructureId(
             structure_id=structid, token=token
@@ -725,12 +817,12 @@ class Owner(models.Model):
             token=token,
         ).results()
 
-        contracts = []
-
-        for esi_contract in esi_contracts:
-            contracts.append(esi_contract)
-
-        return contracts
+        return [
+            c
+            for c in esi_contracts
+            if getattr(c, "type", None) == "item_exchange"
+            and getattr(c, "price", None) is not None
+        ]
 
     @fetch_token_for_owner(["esi-contracts.read_corporation_contracts.v1"])
     def _fetch_corporation_contracts(self, token: Token) -> list:
@@ -741,12 +833,12 @@ class Owner(models.Model):
             token=token,
         ).results()
 
-        contracts = []
-
-        for esi_contract in esi_contracts:
-            contracts.append(esi_contract)
-
-        return contracts
+        return [
+            c
+            for c in esi_contracts
+            if getattr(c, "type", None) == "item_exchange"
+            and getattr(c, "price", None) is not None
+        ]
 
     def _set_suspicious_contract_notifications(self, contract):
         # List for all notes
@@ -775,37 +867,50 @@ class Owner(models.Model):
                 "Error adding items for contract %s: %s" % (contract.contract_id, e)
             )
 
-    def _set_contract_notifications(self, tracking, contract, corporations, program):
+    def _set_contract_notifications(
+        self,
+        tracking,
+        contract,
+        corporations,
+        program,
+        has_requested_items: bool = False,
+    ):
         # List for all notes
         notes = []
 
-        # Get structure id for tracked contract
-        structure_id = Program.objects.filter(pk=program.id).values_list(
-            "location__structure_id", flat=True
-        )
+        # Get structure ids for tracked contract
+        structure_ids = [
+            sid
+            for sid in Program.objects.filter(pk=program.id).values_list(
+                "location__structure_id", flat=True
+            )
+            if sid is not None
+        ]
 
-        logger.debug("Got valid locations for program: %s" % structure_id)
+        logger.debug("Got valid locations for program: %s" % structure_ids)
 
         logger.debug(
             "Checking if items in contract %s match items in tracking %s "
             % (contract.id, tracking.tracking_number)
         )
 
-        # Get items related to tracking object
-        tracking_items = list(
-            TrackingItem.objects.filter(tracking=tracking)
-            .values("eve_type", "quantity")
-            .order_by("eve_type", "quantity")
-        )
+        # Aggregate item quantities by eve_type_id for tracking and contract
+        tracking_items = {
+            row["eve_type_id"]: row["total_qty"]
+            for row in TrackingItem.objects.filter(tracking=tracking)
+            .values("eve_type_id")
+            .annotate(total_qty=Sum("quantity"))
+        }
 
         logger.debug("Got tracking items: %s" % (tracking_items))
 
         # Get actual contract items
-        contract_items = list(
-            ContractItem.objects.filter(contract=contract)
-            .values("eve_type", "quantity")
-            .order_by("eve_type", "quantity")
-        )
+        contract_items = {
+            row["eve_type_id"]: row["total_qty"]
+            for row in ContractItem.objects.filter(contract=contract)
+            .values("eve_type_id")
+            .annotate(total_qty=Sum("quantity"))
+        }
 
         logger.debug("Got contract items: %s" % (contract_items))
 
@@ -814,8 +919,19 @@ class Owner(models.Model):
                 contract=contract,
                 icon="fa-unlink",
                 color="red",
-                header="Item missmatch",
+                header="Item mismatch",
                 message="Tracked items do not match the actual items in the contract. See details for more info.",
+            )
+
+            notes.append(note)
+
+        if has_requested_items:
+            note = ContractNotification(
+                contract=contract,
+                icon="fa-exclamation-triangle",
+                color="red",
+                header="Requested items",
+                message="Contract requests items from the buyer in addition to offering items.",
             )
 
             notes.append(note)
@@ -828,17 +944,17 @@ class Owner(models.Model):
             % (tracking.net_price, contract.price)
         )
 
-        tracking_net_price = math.trunc(tracking.net_price)
+        expected_price = max(0, math.trunc(tracking.net_price))
         contract_net_price = math.trunc(contract.price)
 
         logger.debug(
             "Contract Notes: Tracking price is set to %s and contract price is set to %s"
-            % (tracking_net_price, contract_net_price)
+            % (expected_price, contract_net_price)
         )
 
-        if tracking_net_price >= 0 and tracking_net_price != contract_net_price:
-            # If contract price is bellow tracked price
-            if contract_net_price > tracking_net_price:
+        if expected_price != contract_net_price:
+            # If contract price is above tracked price
+            if contract_net_price > expected_price:
                 note = ContractNotification(
                     contract=contract,
                     icon="fa-dollar-sign",
@@ -854,18 +970,18 @@ class Owner(models.Model):
                     contract=contract,
                     icon="fa-dollar-sign",
                     color="orange",
-                    header="low ask price",
-                    message="Ask price is bellow the calculated price for this contract",
+                    header="Low ask price",
+                    message="Ask price is below the calculated price for this contract",
                 )
 
                 notes.append(note)
 
-        if structure_id and contract.start_location_id not in structure_id:
+        if structure_ids and contract.start_location_id not in structure_ids:
             note = ContractNotification(
                 contract=contract,
                 icon="fa-compass",
                 color="red",
-                header="Location missmatch",
+                header="Location mismatch",
                 message="Contract location does not match program location",
             )
 
@@ -876,7 +992,7 @@ class Owner(models.Model):
                 contract=contract,
                 icon="fa-home",
                 color="orange",
-                header="Receiver missmatch",
+                header="Receiver mismatch",
                 message="Contract is made for corporation while it should be made directly to the program managers character",
             )
 
@@ -887,7 +1003,7 @@ class Owner(models.Model):
                 contract=contract,
                 icon="fa-user",
                 color="orange",
-                header="Receiver missmatch",
+                header="Receiver mismatch",
                 message="Contract is made for the program managers character while it should be made to the managers corporation",
             )
 
@@ -899,7 +1015,7 @@ class Owner(models.Model):
                 icon="fa-exclamation",
                 color="orange",
                 header="Title variation",
-                message="Contract description contains extra characterse besides the tracking number. The description should be: '%s', instead it is: '%s'"
+                message="Contract description contains extra characters besides the tracking number. The description should be: '%s', instead it is: '%s'"
                 % (tracking.tracking_number, contract.title),
             )
 
@@ -911,7 +1027,7 @@ class Owner(models.Model):
                 icon="fa-hand-holding-usd",
                 color="green",
                 header="Donation",
-                message="Contact contains a donation",
+                message="Contract contains a donation",
             )
 
             notes.append(note)
@@ -920,6 +1036,7 @@ class Owner(models.Model):
             note = ContractNotification(
                 contract=contract,
                 icon="fa-message",
+                color="blue",
                 header="Additional notes",
                 message="Extra notes provided by the seller",
             )
@@ -945,19 +1062,9 @@ class Owner(models.Model):
         error = None
 
         # abort if character is not configured
-        if self.character is None:
-            logger.error("%s: No character configured to sync", self)
+        if not self.character_id:
+            logger.error("Owner %s: No character configured to sync", self.pk)
             error = self.ERROR_NO_CHARACTER
-
-        # abort if character does not have sufficient permissions
-        elif self.corporation and not self.character.user.has_perm(
-            "buybackprogram.manage_programs"
-        ):
-            logger.error(
-                "%s: This character does not have sufficient permission to sync contracts",
-                self,
-            )
-            error = self.ERROR_INSUFFICIENT_PERMISSIONS
 
         # abort if character does not have sufficient permissions
         elif not self.character.user.has_perm("buybackprogram.manage_programs"):
@@ -980,10 +1087,10 @@ class Owner(models.Model):
                     .first()
                 )
             except TokenInvalidError:
-                logger.error("%s: Invalid token for fetching calendars", self)
+                logger.error("%s: Invalid token for syncing contracts", self)
                 error = self.ERROR_TOKEN_INVALID
             except TokenExpiredError:
-                logger.error("%s: Token expired for fetching calendars", self)
+                logger.error("%s: Token expired for syncing contracts", self)
                 error = self.ERROR_TOKEN_EXPIRED
             else:
                 if not token:
@@ -1036,17 +1143,13 @@ class Location(models.Model):
     )
 
     def __str__(self):
-        return (
-            self.eve_solar_system.name
-            + " | "
-            + self.name
-            + ", ID: "
-            + str(self.structure_id)
-        )
+        system_name = self.eve_solar_system.name if self.eve_solar_system else "Unknown"
+        return system_name + " | " + self.name + ", ID: " + str(self.structure_id)
 
     @property
     def location_display_name(self):
-        return self.eve_solar_system.name + ": " + self.name
+        system_name = self.eve_solar_system.name if self.eve_solar_system else "Unknown"
+        return system_name + ": " + self.name
 
 
 class Program(models.Model):
@@ -1467,11 +1570,14 @@ class Faq(models.Model):
 
 class EveEntityManager(models.Manager):
     def bulk_get_or_create_esi(self, entity_ids: list[int]):
-        existing = self.filter(id__in=entity_ids)
+        unique_ids = sorted({eid for eid in entity_ids if eid})
+        if not unique_ids:
+            return self.none()
+
+        existing = self.filter(id__in=unique_ids)
         existing_ids = set(existing.values_list("id", flat=True))
 
-        missing_ids = [eid for eid in entity_ids if eid not in existing_ids]
-        missing_ids.sort()
+        missing_ids = [eid for eid in unique_ids if eid not in existing_ids]
 
         if len(missing_ids) == 0:
             return existing
@@ -1482,7 +1588,7 @@ class EveEntityManager(models.Manager):
                 body=list(missing)
             ).results(return_response=True)
 
-            if response.status_code == 304:
+            if response is not None and response.status_code == 304:
                 continue
 
             new_entities.extend(
@@ -1492,12 +1598,20 @@ class EveEntityManager(models.Manager):
                 ]
             )
 
-        self.bulk_create(new_entities)
+        if new_entities:
+            self.bulk_create(new_entities, ignore_conflicts=True)
 
-        return self.filter(id__in=entity_ids)
+        return self.filter(id__in=unique_ids)
 
     def get_or_create_esi(self, entity_id: int):
-        return self.bulk_get_or_create_esi(entity_ids=[entity_id])[0]
+        entity = self.bulk_get_or_create_esi(entity_ids=[entity_id]).first()
+        if entity is None:
+            return self.model(
+                id=entity_id,
+                name=f"Unknown ({entity_id})",
+                category=self.model.Category.CHARACTER,
+            )
+        return entity
 
 
 class EveEntity(models.Model):

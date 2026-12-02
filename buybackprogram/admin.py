@@ -37,7 +37,7 @@ class ProgramAdmin(admin.ModelAdmin):
 
 
 class FaqAdmin(admin.ModelAdmin):
-    model = Program
+    model = Faq
 
     list_display = (
         "header",
