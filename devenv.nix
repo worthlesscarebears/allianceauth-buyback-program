@@ -3,6 +3,7 @@
 {
   packages = [ pkgs.git pkgs.nixd pkgs.libmysqlclient  ];
 
+    languages.rust.enable = true;
     languages.nix.enable = true;
     languages.python = {
       enable = true;
