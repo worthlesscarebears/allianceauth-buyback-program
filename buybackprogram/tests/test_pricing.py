@@ -828,34 +828,41 @@ class TestOreRefiningCompressionDensityAndHauling(TestCase):
 
 class TestPrefetchPricesForItems(TestCase):
     @patch("buybackprogram.helpers.fetch_bulk_prices")
-    def test_normal_items_use_live_janice_prices_with_zero_pricer_calls(
+    def test_normal_items_batch_fetch_accurate_buy_and_sell_from_pricer(
         self, mock_bulk
     ):
         trit = ItemTypeFactory(name="Tritanium")
         pyer = ItemTypeFactory(name="Pyerite")
         program = ProgramFactory()
+        # Simulate Janice /appraisal bug where sellPrice5DayMedian equals buyPrice5DayMedian
         appraisal_items = [
             _janice_appraisal_item(
-                eid=trit.id, name=trit.name, amount=100, top5_buy=4.0, top5_sell=5.0
+                eid=trit.id, name=trit.name, amount=100, top5_buy=4.0, top5_sell=4.0
             ),
             _janice_appraisal_item(
-                eid=pyer.id, name=pyer.name, amount=50, top5_buy=10.0, top5_sell=12.0
+                eid=pyer.id, name=pyer.name, amount=50, top5_buy=10.0, top5_sell=10.0
             ),
         ]
+        mock_bulk.return_value = {
+            trit.id: (Decimal("4.00"), Decimal("5.00")),
+            pyer.id: (Decimal("10.00"), Decimal("12.00")),
+        }
 
         prices, compressed, materials, _ = prefetch_prices_for_items(
             appraisal_items, {trit.id: trit, pyer.id: pyer}, program
         )
 
-        mock_bulk.assert_not_called()
-        self.assertEqual(prices[trit.id].buy, Decimal("4.0"))
-        self.assertEqual(prices[pyer.id].sell, Decimal("12.0"))
+        mock_bulk.assert_called_once()
+        self.assertEqual(set(mock_bulk.call_args.args[0]), {trit.id, pyer.id})
+        self.assertEqual(prices[trit.id].buy, Decimal("4.00"))
+        self.assertEqual(prices[trit.id].sell, Decimal("5.00"))
+        self.assertEqual(prices[pyer.id].sell, Decimal("12.00"))
         self.assertEqual(compressed, {})
         self.assertEqual(materials, {})
         self.assertTrue(ItemPrices.objects.filter(eve_type=trit).exists())
 
     @patch("buybackprogram.helpers.fetch_bulk_prices")
-    def test_ore_items_batch_missing_compressed_and_material_prices_in_one_call(
+    def test_ore_items_batch_missing_pasted_compressed_and_material_prices_in_one_call(
         self, mock_bulk
     ):
         asteroid_cat = ItemCategoryFactory(id=ASTEROID_CATEGORY_ID, name="Asteroid")
@@ -887,6 +894,7 @@ class TestPrefetchPricesForItems(TestCase):
         )
 
         mock_bulk.return_value = {
+            raw_ore.id: (Decimal("14.00"), Decimal("16.00")),
             compressed_ore.id: (Decimal("150.00"), Decimal("160.00")),
             trit.id: (Decimal("4.50"), Decimal("5.00")),
         }
@@ -908,9 +916,10 @@ class TestPrefetchPricesForItems(TestCase):
 
         mock_bulk.assert_called_once()
         requested_ids = set(mock_bulk.call_args.args[0])
-        self.assertEqual(requested_ids, {compressed_ore.id, trit.id})
+        self.assertEqual(requested_ids, {raw_ore.id, compressed_ore.id, trit.id})
         self.assertEqual(compressed[raw_ore.id], compressed_ore)
         self.assertEqual(len(materials[raw_ore.id]), 2)
+        self.assertEqual(prices[raw_ore.id].sell, Decimal("16.00"))
         self.assertEqual(prices[compressed_ore.id].buy, Decimal("150.00"))
         self.assertEqual(prices[trit.id].buy, Decimal("4.50"))
         self.assertEqual(prices[pyer.id].buy, Decimal("11.00"))

@@ -103,9 +103,10 @@ class TestProgramCalculateView(TestCase):
         self.assertIsNone(response.context["tracking_number"])
         self.assertEqual(Tracking.objects.count(), 0)
 
+    @patch("buybackprogram.helpers.fetch_bulk_prices")
     @patch("buybackprogram.views.calculate.appraise_items")
     def test_valid_post_creates_tracking_excludes_disallowed_and_blueprints_and_warns_failures(
-        self, mock_appraise
+        self, mock_appraise, mock_bulk
     ):
         accepted = ItemTypeFactory(name="Tritanium")
         disallowed = ItemTypeFactory(name="Forbidden Ore")
@@ -115,6 +116,12 @@ class TestProgramCalculateView(TestCase):
         bp_category = ItemCategoryFactory(id=BLUEPRINT_CATEGORY_ID, name="Blueprint")
         bp_group = ItemGroupFactory(category=bp_category, name="Ship Blueprint")
         blueprint = ItemTypeFactory(name="Rifter Blueprint", group=bp_group)
+
+        mock_bulk.return_value = {
+            accepted.id: (Decimal("5.00"), Decimal("6.00")),
+            disallowed.id: (Decimal("50.00"), Decimal("60.00")),
+            blueprint.id: (Decimal("1000.00"), Decimal("1100.00")),
+        }
 
         mock_appraise.return_value = _make_appraisal(
             [
@@ -164,11 +171,17 @@ class TestProgramCalculateView(TestCase):
             f"Expected appraisal failure warning, got: {[str(m) for m in messages_list]}",
         )
 
+    @patch("buybackprogram.helpers.fetch_bulk_prices")
     @patch("buybackprogram.views.calculate.appraise_items")
-    def test_post_only_rejected_items_creates_zero_trackings(self, mock_appraise):
+    def test_post_only_rejected_items_creates_zero_trackings(
+        self, mock_appraise, mock_bulk
+    ):
         bp_category = ItemCategoryFactory(id=BLUEPRINT_CATEGORY_ID, name="Blueprint")
         bp_group = ItemGroupFactory(category=bp_category, name="Ship Blueprint")
         blueprint = ItemTypeFactory(name="Punisher Blueprint", group=bp_group)
+        mock_bulk.return_value = {
+            blueprint.id: (Decimal("1000.00"), Decimal("1100.00")),
+        }
 
         mock_appraise.return_value = _make_appraisal(
             [{"eid": blueprint.id, "name": blueprint.name, "amount": 1, "buy": 1000.0}]

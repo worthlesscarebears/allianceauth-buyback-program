@@ -247,19 +247,19 @@ def prefetch_prices_for_items(appraisal_items, item_types_by_id, program):
         )
     }
 
-    # 1. Extract live prices from pasted Janice appraisal items and upsert cache
-    live_price_map: dict[int, tuple[Decimal, Decimal]] = {}
+    # 1. Collect pasted type IDs (Janice /appraisal has an upstream bug where
+    # sellPrice5DayMedian mirrors buyPrice5DayMedian, so we resolve accurate
+    # 5-day median buy & sell prices via fresh ItemPrices cache + single batched
+    # /pricer call for all pasted and derived items).
+    all_needed_type_ids: set[int] = set()
     for appraisal_item in appraisal_items:
         eid = appraisal_item.item_type.eid
         if eid in item_types_by_id:
-            live_price_map[eid] = extract_janice_prices(appraisal_item)
-
-    prices_by_type_id = _upsert_item_prices(live_price_map, now)
+            all_needed_type_ids.add(eid)
 
     # 2. Identify derived type IDs (refined materials & compressed ore variants)
     ore_types = [t for t in item_types_by_id.values() if is_ore(t)]
     ore_ids = [t.id for t in ore_types]
-    derived_type_ids: set[int] = set()
 
     materials_by_type_id: dict[int, list[ItemTypeMaterials]] = {}
     if ore_ids and program.use_refined_value:
@@ -271,7 +271,7 @@ def prefetch_prices_for_items(appraisal_items, item_types_by_id, program):
         ).select_related("material_item_type")
         for material in materials_qs:
             materials_by_type_id[material.item_type_id].append(material)
-            derived_type_ids.add(material.material_item_type_id)
+            all_needed_type_ids.add(material.material_item_type_id)
 
     compressed_by_type_id: dict[int, ItemType] = {}
     if ore_types and (
@@ -282,7 +282,7 @@ def prefetch_prices_for_items(appraisal_items, item_types_by_id, program):
             en_name = _get_item_en_name(ore)
             if en_name.startswith("Compressed "):
                 compressed_by_type_id[ore.id] = ore
-                derived_type_ids.add(ore.id)
+                all_needed_type_ids.add(ore.id)
             elif en_name:
                 wanted_names.add(_compressed_name_for(en_name))
 
@@ -295,21 +295,23 @@ def prefetch_prices_for_items(appraisal_items, item_types_by_id, program):
             compressed_type = found_compressed.get(compressed_name)
             if compressed_type is not None:
                 compressed_by_type_id[ore.id] = compressed_type
-                derived_type_ids.add(compressed_type.id)
+                all_needed_type_ids.add(compressed_type.id)
 
-    # 3. Resolve derived type prices from fresh DB cache, then single bulk Janice call
-    missing_derived = [tid for tid in derived_type_ids if tid not in prices_by_type_id]
-    if missing_derived:
+    # 3. Resolve all needed prices from fresh DB cache, then single bulk /pricer call
+    prices_by_type_id: dict[int, ItemPrices] = {}
+    if all_needed_type_ids:
         ttl_minutes = app_settings.get_price_cache_ttl_minutes()
         cutoff = now - timedelta(minutes=ttl_minutes)
         cached_qs = ItemPrices.objects.filter(
-            eve_type_id__in=missing_derived,
+            eve_type_id__in=all_needed_type_ids,
             updated__gte=cutoff,
         )
         for cached in cached_qs:
             prices_by_type_id[cached.eve_type_id] = cached
 
-        still_missing = [tid for tid in missing_derived if tid not in prices_by_type_id]
+        still_missing = [
+            tid for tid in all_needed_type_ids if tid not in prices_by_type_id
+        ]
         if still_missing:
             fetched = fetch_bulk_prices(still_missing)
             to_upsert = {
