@@ -58,7 +58,7 @@
                         {% trans "Use" %}
                     </a>
 
-                    {% if perms.buybackprogram.see_leaderboard %}
+                    {% if program.owner.user == request.user or perms.buybackprogram.see_leaderboard %}
                         <a class="btn btn-sm btn-info" href="{% url 'buybackprogram:program_leaderboard' program_pk=program.id %}">{% trans "Leaderboard" %}</a>
                     {% endif %}
 
@@ -80,7 +80,7 @@
             {% endfor %}
         </tbody>
     </table>
-
+</div>
 
 {% endblock %}
 

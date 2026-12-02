@@ -1,17 +1,21 @@
 import json
 import os
+from collections import defaultdict
 from datetime import datetime
 
 from django.conf import settings
 from django.contrib.auth.decorators import login_required, permission_required
+from django.core.cache import cache
+from django.core.exceptions import PermissionDenied
 from django.db.models import Q
-from django.shortcuts import render
+from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 
 from allianceauth.authentication.models import CharacterOwnership
 from allianceauth.services.hooks import get_extension_logger
 
 from buybackprogram.app_settings import BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS
+from buybackprogram.helpers import user_can_access_program
 from buybackprogram.notes import (
     note_missing_from_contract,
     note_missing_from_tracking,
@@ -25,12 +29,21 @@ from ..models import (
     ContractItem,
     ContractNotification,
     EveEntity,
+    Owner,
     Program,
     Tracking,
     TrackingItem,
 )
 
 logger = get_extension_logger(__name__)
+
+
+def _resolve_entity_names(entity_ids) -> dict[int, str]:
+    unique_ids = list({eid for eid in entity_ids if eid is not None})
+    if not unique_ids:
+        return {}
+    entities = EveEntity.objects.bulk_get_or_create_esi(unique_ids)
+    return {entity.id: entity.name for entity in entities}
 
 
 @login_required
@@ -54,12 +67,21 @@ def my_stats(request):
     )
 
     # Get all tracking objects that have a linked contract to them for the user
-    tracking_numbers = (
+    tracking_numbers = list(
         Tracking.objects.filter(contract__isnull=False)
         .filter(contract__issuer_id__in=characters)
-        .filter(contract__date_expired__gte=timezone.now())
-        .prefetch_related("contract")
+        .filter(
+            Q(contract__status="finished")
+            | Q(contract__date_expired__gte=timezone.now())
+        )
+        .select_related("contract")
     )
+
+    entity_ids = set()
+    for tracking in tracking_numbers:
+        entity_ids.add(tracking.contract.issuer_id)
+        entity_ids.add(tracking.contract.assignee_id)
+    entity_names = _resolve_entity_names(entity_ids)
 
     # Loop tracking objects to see if we have any contracts
     for tracking in tracking_numbers:
@@ -77,14 +99,14 @@ def my_stats(request):
             values["finished_count"] += 1
 
         # Get the name for the issuer
-        tracking.contract.issuer_name = EveEntity.objects.get_or_create_esi(
-            tracking.contract.issuer_id
-        ).name
+        tracking.contract.issuer_name = entity_names.get(
+            tracking.contract.issuer_id, f"Unknown ({tracking.contract.issuer_id})"
+        )
 
         # Get the name for the assignee
-        tracking.contract.assignee_name = EveEntity.objects.get_or_create_esi(
-            tracking.contract.assignee_id
-        ).name
+        tracking.contract.assignee_name = entity_names.get(
+            tracking.contract.assignee_id, f"Unknown ({tracking.contract.assignee_id})"
+        )
 
         # Add contract to the valid contract list
         valid_contracts.append(tracking)
@@ -101,9 +123,16 @@ def my_stats(request):
 
 
 @login_required
-@permission_required("buybackprogram.manage_programs")
 def leaderboard(request, program_pk):
-    program = Program.objects.get(pk=program_pk)
+    program = get_object_or_404(
+        Program.objects.select_related("owner__user"), pk=program_pk
+    )
+
+    if not user_can_access_program(request.user, program) or not (
+        program.owner.user == request.user
+        or request.user.has_perm("buybackprogram.see_leaderboard")
+    ):
+        raise PermissionDenied
 
     # Tracker values
     monthstats = {
@@ -112,35 +141,42 @@ def leaderboard(request, program_pk):
         "months": None,  # all months
     }
     # Get all tracking objects that have a linked contract to them for the user
-    tracking_numbers = (
+    tracking_numbers = list(
         Tracking.objects.filter(program_id=program_pk)
         .filter(contract__isnull=False)
-        .prefetch_related("contract")
+        .select_related("contract")
     )
 
-    # Loop all tracking objects
-    for tracking in tracking_numbers:
-        # For finished contracts, gather more data
-        if tracking.contract.status == "finished":
-            month = datetime.strftime(tracking.contract.date_issued, "%Y-%m:%B %Y")
-            if month not in monthstats["users"]:
-                monthstats["users"][month] = {}  # User data per month
+    finished_trackings = [
+        tracking
+        for tracking in tracking_numbers
+        if tracking.contract.status == "finished"
+    ]
+    entity_names = _resolve_entity_names(
+        tracking.contract.issuer_id for tracking in finished_trackings
+    )
 
-            # Collect ISK data per user
-            user = tracking.contract.issuer_id
-            if user not in monthstats["users"][month]:
-                monthstats["users"][month][user] = [
-                    0,  # contract total
-                    0,  # donation total
-                ]
-            monthstats["users"][month][user][0] += float(tracking.contract.price)
-            monthstats["users"][month][user][1] += float(tracking.donation)
+    # Loop all finished tracking objects
+    for tracking in finished_trackings:
+        month = datetime.strftime(tracking.contract.date_issued, "%Y-%m:%B %Y")
+        if month not in monthstats["users"]:
+            monthstats["users"][month] = {}  # User data per month
 
-            if user not in monthstats["userinfo"]:
-                monthstats["userinfo"][user] = {
-                    "name": EveEntity.objects.get_or_create_esi(user).name,
-                    "pic": f"https://images.evetech.net/characters/{user}/portrait?size=32",
-                }
+        # Collect ISK data per user
+        user = tracking.contract.issuer_id
+        if user not in monthstats["users"][month]:
+            monthstats["users"][month][user] = [
+                0,  # contract total
+                0,  # donation total
+            ]
+        monthstats["users"][month][user][0] += float(tracking.contract.price)
+        monthstats["users"][month][user][1] += float(tracking.donation or 0)
+
+        if user not in monthstats["userinfo"]:
+            monthstats["userinfo"][user] = {
+                "name": entity_names.get(user, f"Unknown ({user})"),
+                "pic": f"https://images.evetech.net/characters/{user}/portrait?size=32",
+            }
 
     monthstats["months"] = sorted(list(monthstats["users"].keys()))
     context = {
@@ -152,17 +188,34 @@ def leaderboard(request, program_pk):
 
 
 @login_required
-@permission_required("buybackprogram.manage_programs")
 def program_performance(request, program_pk):
-    static_path = os.path.join(settings.STATIC_ROOT, "buybackprogram/performance_data")
-    filename = f"program_performance_{program_pk}.json"
-    file_path = os.path.join(static_path, filename)
+    program = get_object_or_404(
+        Program.objects.select_related("owner__user"), pk=program_pk
+    )
 
-    try:
-        # Try to open the file and load the JSON data
-        with open(file_path, "r") as file:
-            context = json.load(file)
-    except FileNotFoundError:
+    if not user_can_access_program(request.user, program) or not (
+        program.owner.user == request.user
+        or request.user.has_perm("buybackprogram.see_performance")
+    ):
+        raise PermissionDenied
+
+    cache_key = f"buybackprogram:performance:{program_pk}"
+    data = cache.get(cache_key)
+
+    if data is None and settings.STATIC_ROOT:
+        static_path = os.path.join(
+            settings.STATIC_ROOT, "buybackprogram/performance_data"
+        )
+        filename = f"program_performance_{program_pk}.json"
+        file_path = os.path.join(static_path, filename)
+
+        try:
+            with open(file_path, "r") as file:
+                data = json.load(file)
+        except FileNotFoundError:
+            data = None
+
+    if data is None:
         messages_plus.error(
             request,
             "Error: The performance data file is missing for this program. Please generate the report first.",
@@ -170,7 +223,12 @@ def program_performance(request, program_pk):
         return render(
             request,
             "buybackprogram/performance.html",
+            {"has_data": False, "program": program},
         )
+
+    context = dict(data)
+    context["has_data"] = True
+    context["program"] = program
 
     return render(request, "buybackprogram/performance.html", context)
 
@@ -202,15 +260,36 @@ def program_stats(request):
     )
 
     # Get all tracking objects that have a linked contract to them for the user
-    tracking_numbers = (
+    tracking_numbers = list(
         Tracking.objects.filter(contract__isnull=False)
         .filter(
             Q(contract__assignee_id__in=characters)
             | Q(contract__assignee_id__in=corporations)
         )
-        .filter(contract__date_expired__gte=timezone.now())
-        .prefetch_related("contract")
+        .filter(
+            Q(contract__status="finished")
+            | Q(contract__date_expired__gte=timezone.now())
+        )
+        .select_related("contract")
     )
+
+    entity_ids = set()
+    for tracking in tracking_numbers:
+        entity_ids.add(tracking.contract.issuer_id)
+        entity_ids.add(tracking.contract.assignee_id)
+
+    untracked_list = []
+    if BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS:
+        untracked_list = list(
+            Contract.objects.filter(
+                Q(assignee_id__in=characters) | Q(assignee_id__in=corporations)
+            ).filter(no_tracking=True, status="outstanding")
+        )
+        for contract in untracked_list:
+            entity_ids.add(contract.issuer_id)
+            entity_ids.add(contract.assignee_id)
+
+    entity_names = _resolve_entity_names(entity_ids)
 
     # Loop tracking objects to see if we have any contracts
     for tracking in tracking_numbers:
@@ -228,23 +307,20 @@ def program_stats(request):
             values["finished_count"] += 1
 
         # Get the name for the issuer
-        tracking.contract.issuer_name = EveEntity.objects.get_or_create_esi(
-            tracking.contract.issuer_id
-        ).name
+        tracking.contract.issuer_name = entity_names.get(
+            tracking.contract.issuer_id, f"Unknown ({tracking.contract.issuer_id})"
+        )
 
         # Get the name for the assignee
-        tracking.contract.assignee_name = EveEntity.objects.get_or_create_esi(
-            tracking.contract.assignee_id
-        ).name
+        tracking.contract.assignee_name = entity_names.get(
+            tracking.contract.assignee_id, f"Unknown ({tracking.contract.assignee_id})"
+        )
 
         # Add contract to the valid contract list
         valid_contracts.append(tracking)
 
     if BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS:
-        # Get pending contracts that have no tracking assigned to them
-        untracked_contracts = Contract.objects.filter(
-            Q(assignee_id__in=characters) | Q(assignee_id__in=corporations)
-        ).filter(no_tracking=True, status="outstanding")
+        untracked_contracts = untracked_list
 
         logger.debug("Got %s untracked contracts" % len(untracked_contracts))
 
@@ -255,20 +331,20 @@ def program_stats(request):
             contract.notes = ContractNotification.objects.filter(contract=contract)
 
             # Get the name for the issuer
-            contract.issuer_name = EveEntity.objects.get_or_create_esi(
-                contract.issuer_id
-            ).name
+            contract.issuer_name = entity_names.get(
+                contract.issuer_id, f"Unknown ({contract.issuer_id})"
+            )
 
             # Get the name for the assignee
-            contract.assignee_name = EveEntity.objects.get_or_create_esi(
-                contract.assignee_id
-            ).name
+            contract.assignee_name = entity_names.get(
+                contract.assignee_id, f"Unknown ({contract.assignee_id})"
+            )
 
     context = {
         "contracts": valid_contracts,
         "untracked_contracts": untracked_contracts,
         "values": values,
-        "mine": True,
+        "mine": False,
         "BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS": BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS,
     }
 
@@ -293,11 +369,30 @@ def program_stats_all(request):
     }
 
     # Get all tracking objects that have a linked contract to them for the user
-    tracking_numbers = (
+    tracking_numbers = list(
         Tracking.objects.filter(contract__isnull=False)
-        .filter(contract__date_expired__gte=timezone.now())
-        .prefetch_related("contract")
+        .filter(
+            Q(contract__status="finished")
+            | Q(contract__date_expired__gte=timezone.now())
+        )
+        .select_related("contract")
     )
+
+    entity_ids = set()
+    for tracking in tracking_numbers:
+        entity_ids.add(tracking.contract.issuer_id)
+        entity_ids.add(tracking.contract.assignee_id)
+
+    untracked_list = []
+    if BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS:
+        untracked_list = list(
+            Contract.objects.filter(no_tracking=True, status="outstanding")
+        )
+        for contract in untracked_list:
+            entity_ids.add(contract.issuer_id)
+            entity_ids.add(contract.assignee_id)
+
+    entity_names = _resolve_entity_names(entity_ids)
 
     # Loop tracking objects to see if we have any contracts
     for tracking in tracking_numbers:
@@ -315,21 +410,18 @@ def program_stats_all(request):
             values["finished_count"] += 1
 
         # Get the name for the issuer
-        tracking.contract.issuer_name = EveEntity.objects.get_or_create_esi(
-            tracking.contract.issuer_id
-        ).name
+        tracking.contract.issuer_name = entity_names.get(
+            tracking.contract.issuer_id, f"Unknown ({tracking.contract.issuer_id})"
+        )
         # Get the name for the assignee
-        tracking.contract.assignee_name = EveEntity.objects.get_or_create_esi(
-            tracking.contract.assignee_id
-        ).name
+        tracking.contract.assignee_name = entity_names.get(
+            tracking.contract.assignee_id, f"Unknown ({tracking.contract.assignee_id})"
+        )
 
         valid_contracts.append(tracking)
 
     if BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS:
-        # Get pending contracts that have no tracking assigned to them
-        untracked_contracts = Contract.objects.filter(
-            no_tracking=True, status="outstanding"
-        )
+        untracked_contracts = untracked_list
 
         logger.debug("Got %s untracked contracts" % len(untracked_contracts))
 
@@ -340,20 +432,20 @@ def program_stats_all(request):
             contract.notes = ContractNotification.objects.filter(contract=contract)
 
             # Get the name for the issuer
-            contract.issuer_name = EveEntity.objects.get_or_create_esi(
-                contract.issuer_id
-            ).name
+            contract.issuer_name = entity_names.get(
+                contract.issuer_id, f"Unknown ({contract.issuer_id})"
+            )
 
             # Get the name for the assignee
-            contract.assignee_name = EveEntity.objects.get_or_create_esi(
-                contract.assignee_id
-            ).name
+            contract.assignee_name = entity_names.get(
+                contract.assignee_id, f"Unknown ({contract.assignee_id})"
+            )
 
     context = {
         "contracts": valid_contracts,
         "untracked_contracts": untracked_contracts,
         "values": values,
-        "mine": True,
+        "mine": False,
         "BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS": BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS,
     }
 
@@ -363,43 +455,91 @@ def program_stats_all(request):
 @login_required
 @permission_required("buybackprogram.basic_access")
 def contract_details(request, contract_title):
-    contract = Contract.objects.get(title__contains=contract_title)
+    tracking = get_object_or_404(
+        Tracking.objects.select_related(
+            "contract", "program", "program__owner", "issuer_user"
+        ),
+        tracking_number=contract_title,
+    )
+
+    contract = tracking.contract
+    if contract is None:
+        messages_plus.error(
+            request,
+            "No contract is currently linked to this tracking number.",
+        )
+        return redirect("buybackprogram:my_stats")
+
+    is_authorized = (
+        tracking.issuer_user == request.user
+        or (
+            tracking.program is not None and tracking.program.owner.user == request.user
+        )
+        or request.user.has_perm("buybackprogram.see_all_statics")
+    )
+
+    if not is_authorized:
+        user_characters = set(
+            CharacterOwnership.objects.filter(user=request.user).values_list(
+                "character__character_id", flat=True
+            )
+        )
+        is_corp_manager = (
+            request.user.has_perm("buybackprogram.manage_programs")
+            and Owner.objects.filter(
+                user=request.user, corporation__corporation_id=contract.assignee_id
+            ).exists()
+        )
+        if (
+            contract.issuer_id in user_characters
+            or contract.assignee_id in user_characters
+            or is_corp_manager
+        ):
+            is_authorized = True
+
+    if not is_authorized:
+        messages_plus.error(
+            request,
+            "You do not have permission to view this contract.",
+        )
+        return redirect("buybackprogram:index")
 
     # Get notes for this contract
     notes = ContractNotification.objects.filter(contract=contract)
 
-    # Get items for this contract
-    contract_items = ContractItem.objects.filter(contract=contract)
-
-    # Get tracking object for this contract
-    tracking = Tracking.objects.get(
-        tracking_number=contract_title,
+    # Get items for this contract and tracking
+    contract_items = list(
+        ContractItem.objects.filter(contract=contract).select_related("eve_type")
+    )
+    tracking_items = list(
+        TrackingItem.objects.filter(tracking=tracking).select_related("eve_type")
     )
 
-    # Get tracked items
-    tracking_items = TrackingItem.objects.filter(tracking=tracking)
+    # Aggregate quantities by eve_type_id so duplicate stacks don't cause false mismatches
+    contract_qty_by_type = defaultdict(int)
+    for contract_item in contract_items:
+        contract_qty_by_type[contract_item.eve_type_id] += contract_item.quantity
+
+    tracking_qty_by_type = defaultdict(int)
+    for tracking_item in tracking_items:
+        tracking_qty_by_type[tracking_item.eve_type_id] += tracking_item.quantity
 
     # Find the difference in the created contract and original calculation
     for tracking_item in tracking_items:
         tracking_notes = []
 
-        item_match = False
-        quantity_match = False
-
-        for contract_item in contract_items:
-            if contract_item.eve_type == tracking_item.eve_type:
-                item_match = True
-
-                if contract_item.quantity == tracking_item.quantity:
-                    quantity_match = True
-                    break
+        item_match = tracking_item.eve_type_id in contract_qty_by_type
+        quantity_match = (
+            item_match
+            and contract_qty_by_type[tracking_item.eve_type_id]
+            == tracking_qty_by_type[tracking_item.eve_type_id]
+        )
 
         tracking_item.item_match = item_match
 
         if not item_match:
             tracking_notes.append(note_missing_from_contract(tracking_item.eve_type))
-
-        if item_match and not quantity_match:
+        elif not quantity_match:
             tracking_notes.append(
                 note_quantity_missing_from_contract(tracking_item.eve_type)
             )
@@ -409,36 +549,35 @@ def contract_details(request, contract_title):
     for contract_item in contract_items:
         contract_notes = []
 
-        item_match = False
-        quantity_match = False
-
-        for tracking_item in tracking_items:
-            if contract_item.eve_type == tracking_item.eve_type:
-                item_match = True
-
-                if contract_item.quantity == tracking_item.quantity:
-                    quantity_match = True
-                    break
+        item_match = contract_item.eve_type_id in tracking_qty_by_type
+        quantity_match = (
+            item_match
+            and contract_qty_by_type[contract_item.eve_type_id]
+            == tracking_qty_by_type[contract_item.eve_type_id]
+        )
 
         contract_item.item_match = item_match
 
         if not item_match:
             contract_notes.append(note_missing_from_tracking(contract_item.eve_type))
-
-        if item_match and not quantity_match:
+        elif not quantity_match:
             contract_notes.append(
                 note_quantity_missing_from_tracking(contract_item.eve_type)
             )
 
         contract_item.notes = contract_notes
 
+    entity_names = _resolve_entity_names([contract.issuer_id, contract.assignee_id])
+
     # Get the name for the issuer
-    contract.issuer_name = EveEntity.objects.get_or_create_esi(contract.issuer_id).name
+    contract.issuer_name = entity_names.get(
+        contract.issuer_id, f"Unknown ({contract.issuer_id})"
+    )
 
     # Get the name for the assignee
-    contract.assignee_name = EveEntity.objects.get_or_create_esi(
-        contract.assignee_id
-    ).name
+    contract.assignee_name = entity_names.get(
+        contract.assignee_id, f"Unknown ({contract.assignee_id})"
+    )
 
     # Sort lists by reverse quantity order
     contract_items = sorted(contract_items, key=lambda x: -x.quantity)

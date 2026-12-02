@@ -14,7 +14,7 @@
             <tbody>
                 {% for item in contract_items %}
                         <tr>
-                            <td><img class="item-icon" src="https://image.eveonline.com/Type/{{item.eve_type.id}}_64.png" />{{item.eve_type.name}}</td>
+                            <td><img class="item-icon" src="https://images.evetech.net/types/{{item.eve_type.id}}/icon?size=64" />{{item.eve_type.name}}</td>
                             <td>{{item.quantity|intcomma}}</td>
                             <td>
                                 {% for note in item.notes %}

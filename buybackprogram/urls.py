@@ -12,7 +12,7 @@ urlpatterns = [
     path("location_add", programs.location_add, name="location_add"),
     path("user_settings_edit", common.user_settings_edit, name="user_settings_edit"),
     path(
-        "location<int:location_pk>/remove",
+        "location/<int:location_pk>/remove",
         programs.location_remove,
         name="location_remove",
     ),

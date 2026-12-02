@@ -1,7 +1,7 @@
 from django.contrib.auth.decorators import login_required, permission_required
 from django.db import transaction
 from django.http import HttpResponseRedirect
-from django.shortcuts import redirect, render
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.html import format_html
 from django.utils.translation import gettext_lazy
@@ -39,12 +39,17 @@ def setup(request, token):
         messages_plus.error(
             request,
             format_html(
+                "{}",
                 gettext_lazy(
                     "You can only use your main or alt characters "
                     "to add corporations. "
-                    "However, character %s is neither. "
+                    "However, character %(character)s is neither. "
                 )
-                % format_html("<strong>{}</strong>", token_char.character_name)
+                % {
+                    "character": format_html(
+                        "<strong>{}</strong>", token_char.character_name
+                    )
+                },
             ),
         )
         success = False
@@ -69,6 +74,7 @@ def setup(request, token):
         messages_plus.info(
             request,
             format_html(
+                "{}",
                 gettext_lazy(
                     "%(corporation)s has been added with %(character)s "
                     "as program manager. "
@@ -80,7 +86,7 @@ def setup(request, token):
                     "character": format_html(
                         "<strong>{}</strong>", owner.character.character.character_name
                     ),
-                }
+                },
             ),
         )
 
@@ -92,20 +98,17 @@ def setup(request, token):
 def program_add(request):
     form = ProgramForm(request.POST or None, user=request.user)
 
-    if request.POST and form.is_valid():
-        form = ProgramForm(request.POST, user=request.user)
-
+    if request.method == "POST" and form.is_valid():
         new_program = form.save()
 
+        locations_str = ", ".join(
+            loc.location_display_name for loc in new_program.location.all()
+        )
         messages_plus.success(
             request,
             format_html(
-                gettext_lazy("New program created at %(location)s")
-                % {
-                    "location": format_html(
-                        "<strong>{}</strong>", new_program.location
-                    ),
-                }
+                "New program created at <strong>{}</strong>",
+                locations_str,
             ),
         )
 
@@ -117,37 +120,39 @@ def program_add(request):
 @login_required
 @permission_required("buybackprogram.manage_programs")
 def program_edit(request, program_pk):
-    instance = Program.objects.get(pk=program_pk)
+    instance = get_object_or_404(Program, pk=program_pk)
+
+    if instance.owner.user != request.user:
+        messages_plus.error(
+            request,
+            gettext_lazy("You do not own this program and thus you can't edit it."),
+        )
+        return redirect("buybackprogram:index")
 
     if request.method == "POST":
-        form = ProgramForm(request.POST, user=request.user)
+        form = ProgramForm(request.POST, instance=instance, user=request.user)
+        is_valid = form.is_valid()
 
         logger.debug(
             "Received POST request containing update program form, is valid: %s"
-            % form.is_valid()
+            % is_valid
         )
 
-        if form.is_valid():
-            form = ProgramForm(request.POST, instance=instance, user=request.user)
-
+        if is_valid:
             updated_program = form.save()
 
             if updated_program.name:
                 messages_plus.success(
                     request,
                     format_html(
-                        gettext_lazy("Program %(name)s updated")
-                        % {
-                            "name": format_html(
-                                "<strong>{}</strong>", updated_program.name
-                            ),
-                        }
+                        "Program <strong>{}</strong> updated",
+                        updated_program.name,
                     ),
                 )
             else:
                 messages_plus.success(
                     request,
-                    format_html(gettext_lazy("Program updated")),
+                    gettext_lazy("Program updated"),
                 )
 
             return HttpResponseRedirect(reverse("buybackprogram:index"))
@@ -171,18 +176,29 @@ def location_add(request):
     if request.method != "POST":
         form = LocationForm(user=request.user)
     else:
-        form = LocationForm(
-            request.POST, value=int(request.POST["eve_solar_system"]), user=request.user
-        )
+        try:
+            solar_system_id = int(request.POST.get("eve_solar_system"))
+        except (TypeError, ValueError):
+            solar_system_id = None
+
+        form = LocationForm(request.POST, value=solar_system_id, user=request.user)
 
         if form.is_valid():
+            owner = Owner.objects.filter(user=request.user).first()
+            if owner is None:
+                messages_plus.error(
+                    request,
+                    gettext_lazy(
+                        "You must complete Setup Manager before adding a location."
+                    ),
+                )
+                return redirect("buybackprogram:index")
+
             eve_solar_system = form.cleaned_data["eve_solar_system"]
             name = form.cleaned_data["name"]
             structure_id = form.cleaned_data["structure_id"] or None
 
-            owner = Owner.objects.filter(user=request.user).first()
-
-            created = Location.objects.update_or_create(
+            location, created = Location.objects.update_or_create(
                 eve_solar_system=eve_solar_system,
                 name=name,
                 structure_id=structure_id,
@@ -218,42 +234,34 @@ def location_add(request):
 @login_required
 @permission_required("buybackprogram.manage_programs")
 def location_remove(request, location_pk):
-    location = Location.objects.get(pk=location_pk)
+    location = get_object_or_404(Location, pk=location_pk)
 
-    if location.owner.user == request.user:
+    if location.owner and location.owner.user == request.user:
         location.delete()
 
         messages_plus.warning(
             request,
             format_html(
-                gettext_lazy(
-                    "Deleted location %(location)s. Any programs affiliated with this location has been removed as well."
-                )
-                % {
-                    "location": format_html(
-                        "<strong>{}</strong>", location.eve_solar_system
-                    ),
-                }
+                "Deleted location <strong>{}</strong>. Any programs affiliated with this location has been removed as well.",
+                location.eve_solar_system,
             ),
         )
 
     else:
         messages_plus.error(
             request,
-            format_html(
-                gettext_lazy(
-                    "You did not create this location and thus you can't delete it."
-                )
+            gettext_lazy(
+                "You did not create this location and thus you can't delete it."
             ),
         )
 
-    return redirect("/buybackprogram/location_add")
+    return redirect("buybackprogram:location_add")
 
 
 @login_required
 @permission_required("buybackprogram.manage_programs")
 def program_remove(request, program_pk):
-    program = Program.objects.get(pk=program_pk)
+    program = get_object_or_404(Program, pk=program_pk)
 
     if program.owner.user == request.user:
         program.delete()
@@ -261,21 +269,15 @@ def program_remove(request, program_pk):
         messages_plus.warning(
             request,
             format_html(
-                gettext_lazy("Deleted program %(name)s")
-                % {
-                    "name": format_html("<strong>{}</strong>", program.name),
-                }
+                "Deleted program <strong>{}</strong>",
+                program.name,
             ),
         )
 
     else:
         messages_plus.error(
             request,
-            format_html(
-                gettext_lazy(
-                    "You do not own this program and thus you can't delete it."
-                )
-            ),
+            gettext_lazy("You do not own this program and thus you can't delete it."),
         )
 
     return redirect("buybackprogram:index")

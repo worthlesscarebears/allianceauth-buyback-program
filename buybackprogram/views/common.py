@@ -1,6 +1,5 @@
 from django.contrib.auth.decorators import login_required, permission_required
-from django.db.models import F, Q, Value
-from django.db.models.functions import Concat
+from django.db.models import F, Q
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
 from django.utils.html import format_html
@@ -26,16 +25,7 @@ def index(request):
 
     logger.debug("User %s state is : %s" % (request.user, user_state))
 
-    try:
-        user_settings = UserSettings.objects.get(user=request.user)
-    except UserSettings.DoesNotExist:
-        # create the default settings in the DB for the current user
-        user_settings = UserSettings()
-        user_settings.user = request.user
-        user_settings.save()
-
-        # get the user settings again
-        user_settings = UserSettings.objects.get(user=request.user)
+    UserSettings.objects.get_or_create(user=request.user)
 
     program = (
         Program.objects.filter(
@@ -81,7 +71,9 @@ def item_autocomplete(request):
     items = items.annotate(
         value=F("id"),
         text=F("name"),
-    ).values("value", "text")
+    ).values(
+        "value", "text"
+    )[:50]
 
     return JsonResponse(list(items), safe=False)
 
@@ -99,7 +91,9 @@ def solarsystem_autocomplete(request):
     items = items.annotate(
         value=F("id"),
         text=F("name"),
-    ).values("value", "text")
+    ).values(
+        "value", "text"
+    )[:50]
 
     return JsonResponse(list(items), safe=False)
 
@@ -107,42 +101,30 @@ def solarsystem_autocomplete(request):
 @login_required
 @permission_required("buybackprogram.manage_programs")
 def marketgroup_autocomplete(request):
-    items = ItemMarketGroup.objects.all()
+    items = ItemMarketGroup.objects.select_related("parent_group__parent_group").all()
 
     q = request.GET.get("q", None)
 
     if q is not None:
-        items = items.prefetch_related("parent_group").filter(name__icontains=q)
+        items = items.filter(name__icontains=q)
 
-    items = items.annotate(
-        value=F("id"),
-        text=Concat(
-            F("parent_group__parent_group__name"),
-            Value(" -> "),
-            F("parent_group__name"),
-            Value(" -> "),
-            F("name"),
-        ),
-    ).values("value", "text")
+    results = []
+    for group in items[:50]:
+        parts = []
+        if group.parent_group is not None:
+            if group.parent_group.parent_group is not None:
+                parts.append(group.parent_group.parent_group.name)
+            parts.append(group.parent_group.name)
+        parts.append(group.name)
+        results.append({"value": group.id, "text": " -> ".join(parts)})
 
-    print(items)
-
-    return JsonResponse(list(items), safe=False)
+    return JsonResponse(results, safe=False)
 
 
 @login_required
 @permission_required("buybackprogram.basic_access")
 def user_settings_edit(request):
-    try:
-        user_settings = UserSettings.objects.get(user=request.user)
-    except UserSettings.DoesNotExist:
-        # create the default settings in the DB for the current user
-        user_settings = UserSettings()
-        user_settings.user = request.user
-        user_settings.save()
-
-        # get the user settings again
-        user_settings = UserSettings.objects.get(user=request.user)
+    user_settings, _ = UserSettings.objects.get_or_create(user=request.user)
 
     if request.method != "POST":
         user_settings_form = UserSettingsForm(instance=user_settings)
@@ -161,14 +143,16 @@ def user_settings_edit(request):
                 messages_plus.success(
                     request,
                     format_html(
-                        "Discord notifications <strong>disabled</strong>",
+                        "Discord notifications <strong>{}</strong>",
+                        "disabled",
                     ),
                 )
             else:
                 messages_plus.success(
                     request,
                     format_html(
-                        "Discord notifications <strong>enabled</strong>",
+                        "Discord notifications <strong>{}</strong>",
+                        "enabled",
                     ),
                 )
 

@@ -18,14 +18,14 @@
                 </tr>
                 <tr>
                     <th>{% trans "Donation amount" %}</th>
-                    <td>{{tracking.donation|custom_number_format:2}} ISK <i></i></td>
+                    <td>{{tracking.donation|default:0|custom_number_format:2}} ISK <i></i></td>
                 </tr>
                 <tr>
                     <th style="border-top:2px dotted black;">Net price</th>
                     {% if tracking.net_price >= 0 %}
                         <td style="border-top:2px dotted black;">{{tracking.net_price|custom_number_format:2 }} ISK</td>
                     {% else %}
-                        <td style="border-top:2px dotted black;">0 ISK <i><s>{{tracking.net_price|custom_number_format:2 }} ISK</s></i><td>
+                        <td style="border-top:2px dotted black;">0 ISK <i><s>{{tracking.net_price|custom_number_format:2 }} ISK</s></i></td>
                     {% endif %}
                 </tr>
 
