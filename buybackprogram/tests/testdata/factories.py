@@ -2,17 +2,25 @@ import datetime as dt
 
 import factory
 import factory.fuzzy
+from app_utils.testdata_factories import EveCorporationInfoFactory, UserMainFactory
 from faker import Faker
 
 from django.utils.timezone import now
-from eve_sde.models import ItemType, SolarSystem
-
-from app_utils.testdata_factories import EveCorporationInfoFactory, UserMainFactory
+from eve_sde.models import (
+    ItemCategory,
+    ItemGroup,
+    ItemMarketGroup,
+    ItemType,
+    ItemTypeMaterials,
+    NPCStation,
+    SolarSystem,
+)
 
 from buybackprogram.models import (
     Contract,
     ContractItem,
     ContractNotification,
+    EveEntity,
     ItemPrices,
     Location,
     Owner,
@@ -25,6 +33,86 @@ from buybackprogram.models import (
 
 fake = Faker()
 Faker.seed(0)
+
+
+class ItemCategoryFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = ItemCategory
+
+    id = factory.Sequence(lambda n: 1000 + n)
+    name = factory.Sequence(lambda n: f"Category {n}")
+    published = True
+
+
+class ItemGroupFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = ItemGroup
+
+    id = factory.Sequence(lambda n: 10_000 + n)
+    name = factory.Sequence(lambda n: f"Group {n}")
+    category = factory.SubFactory(ItemCategoryFactory)
+    published = True
+
+
+class ItemMarketGroupFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = ItemMarketGroup
+
+    id = factory.Sequence(lambda n: 20_000 + n)
+    name = factory.Sequence(lambda n: f"Market Group {n}")
+    has_types = True
+    parent_group = None
+
+
+class ItemTypeFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = ItemType
+
+    id = factory.Sequence(lambda n: 30_000 + n)
+    name = factory.Sequence(lambda n: f"Item {n}")
+    group = factory.SubFactory(ItemGroupFactory)
+    market_group = factory.SubFactory(ItemMarketGroupFactory)
+    published = True
+    volume = 1.0
+    packaged_volume = 1.0
+    portion_size = 1
+
+
+class ItemTypeMaterialsFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = ItemTypeMaterials
+
+    item_type = factory.SubFactory(ItemTypeFactory)
+    material_item_type = factory.SubFactory(ItemTypeFactory)
+    quantity = 100
+
+
+class SolarSystemFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = SolarSystem
+
+    id = factory.Sequence(lambda n: 30_000_000 + n)
+    name = factory.Sequence(lambda n: f"System {n}")
+    security_status = 0.5
+
+
+class NPCStationFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = NPCStation
+
+    id = factory.Sequence(lambda n: 60_000_000 + n)
+    name = factory.Sequence(lambda n: f"Station {n}")
+    solar_system = factory.SubFactory(SolarSystemFactory)
+    item_type = factory.SubFactory(ItemTypeFactory)
+
+
+class EveEntityCharacterFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = EveEntity
+
+    id = factory.Sequence(lambda n: 1_000_000 + n)
+    name = factory.Faker("name")
+    category = EveEntity.Category.CHARACTER
 
 
 def random_eve_type_id() -> int:
@@ -86,7 +174,7 @@ class LocationFactory(factory.django.DjangoModelFactory):
     def eve_solar_system(self):
         obj = SolarSystem.objects.order_by("?").first()
         if not obj:
-            raise RuntimeError("No EveSolarSystem found for LocationFactory.")
+            obj = SolarSystemFactory()
         return obj
 
 
@@ -120,7 +208,7 @@ class ProgramItemFactory(factory.django.DjangoModelFactory):
     def item_type(self):
         obj = random_eve_type()
         if not obj:
-            raise RuntimeError("No EveType found for ProgramItemFactory.")
+            obj = ItemTypeFactory()
         return obj
 
 
@@ -134,9 +222,15 @@ class ItemPricesFactory(factory.django.DjangoModelFactory):
 
     @factory.lazy_attribute
     def eve_type(self):
-        obj = random_eve_type()
+        used_ids = ItemPrices.objects.values_list("eve_type_id", flat=True)
+        obj = (
+            ItemType.objects.filter(published=True)
+            .exclude(id__in=used_ids)
+            .order_by("?")
+            .first()
+        )
         if not obj:
-            raise RuntimeError("No EveType found for ProgramItemFactory.")
+            obj = ItemTypeFactory()
         return obj
 
 
@@ -196,10 +290,10 @@ class EsiContractItemFactory(factory.DictFactory):
 
     @factory.lazy_attribute
     def type_id(self):
-        id = random_eve_type_id()
-        if not id:
-            raise RuntimeError("No EveType found for EsiContractItemFactory.")
-        return id
+        type_id = random_eve_type_id()
+        if not type_id:
+            type_id = ItemTypeFactory().id
+        return type_id
 
 
 class ContractItemFactory(factory.django.DjangoModelFactory):
@@ -213,7 +307,7 @@ class ContractItemFactory(factory.django.DjangoModelFactory):
     def eve_type(self):
         obj = random_eve_type()
         if not obj:
-            raise RuntimeError("No EveType found for ProgramItemFactory.")
+            obj = ItemTypeFactory()
         return obj
 
 
@@ -237,7 +331,6 @@ class TrackingFactory(factory.django.DjangoModelFactory):
     taxes = factory.fuzzy.FuzzyInteger(1_000_000, 5_000_000)
     net_price = factory.fuzzy.FuzzyInteger(1_000_000, 100_000_000)
     hauling_cost = factory.fuzzy.FuzzyInteger(1_000_000, 5_000_000)
-    tracking_number = 5  # what is this?
     created_at = factory.fuzzy.FuzzyDateTime(now() - dt.timedelta(days=3))
 
     @factory.lazy_attribute
@@ -257,7 +350,7 @@ class TrackingItemFactory(factory.django.DjangoModelFactory):
     def eve_type(self):
         obj = random_eve_type()
         if not obj:
-            raise RuntimeError("No EveType found for ProgramItemFactory.")
+            obj = ItemTypeFactory()
         return obj
 
 
