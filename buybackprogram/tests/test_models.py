@@ -615,6 +615,95 @@ class TestOwnersUpdateContractFromEsi(NoSocketsTestCase):
         self.assertEqual(contract.status, "finished")
         mock_send_user_notification.assert_not_called()
 
+    def test_should_disable_etag_on_contract_and_item_esi_requests(
+        self,
+        mock_esi,
+        mock_get_location_name,
+        mock_send_user_notification,
+        mock_send_channel,
+    ):
+        eve_type = ItemTypeFactory(name="Zydrine")
+        owner = OwnerFactory(user=self.project_manager)
+        issuer = EveEntityCharacterFactory()
+
+        tracked_char = _make_esi_contract(
+            title="aa-bbp-ETAG01",
+            issuer_id=issuer.id,
+            price=10_000,
+            type="item_exchange",
+        )
+        tracked_corp = _make_esi_contract(
+            title="aa-bbp-ETAG02",
+            issuer_id=issuer.id,
+            assignee_id=owner.corporation.corporation_id,
+            for_corporation=True,
+            price=20_000,
+            type="item_exchange",
+        )
+        untracked_char = _make_esi_contract(
+            title="aa-bbp-UNTRACKED1",
+            issuer_id=issuer.id,
+            price=30_000,
+            type="item_exchange",
+        )
+        untracked_corp = _make_esi_contract(
+            title="aa-bbp-UNTRACKED2",
+            issuer_id=issuer.id,
+            assignee_id=owner.corporation.corporation_id,
+            for_corporation=True,
+            price=40_000,
+            type="item_exchange",
+        )
+        esi_item = _make_esi_contract_item(type_id=eve_type.id, quantity=10)
+
+        char_item_ops = []
+        corp_item_ops = []
+
+        def _get_char_items(character_id, contract_id, token):
+            op = MagicMock()
+            op.results.return_value = [esi_item]
+            char_item_ops.append(op)
+            return op
+
+        def _get_corp_items(corporation_id, contract_id, token):
+            op = MagicMock()
+            op.results.return_value = [esi_item]
+            corp_item_ops.append(op)
+            return op
+
+        mock_esi.client.Contracts.GetCharactersCharacterIdContracts.return_value.results.return_value = [
+            tracked_char,
+            untracked_char,
+        ]
+        mock_esi.client.Contracts.GetCorporationsCorporationIdContracts.return_value.results.return_value = [
+            tracked_corp,
+            untracked_corp,
+        ]
+        mock_esi.client.Contracts.GetCharactersCharacterIdContractsContractIdItems.side_effect = (
+            _get_char_items
+        )
+        mock_esi.client.Contracts.GetCorporationsCorporationIdContractsContractIdItems.side_effect = (
+            _get_corp_items
+        )
+
+        program = ProgramFactory(owner=owner)
+        TrackingFactory(program=program, tracking_number="aa-bbp-ETAG01")
+        TrackingFactory(program=program, tracking_number="aa-bbp-ETAG02")
+        mock_get_location_name.return_value = "Jita 4-4"
+
+        owner.update_contracts_esi()
+
+        mock_esi.client.Contracts.GetCharactersCharacterIdContracts.return_value.results.assert_called_once_with(
+            use_etag=False
+        )
+        mock_esi.client.Contracts.GetCorporationsCorporationIdContracts.return_value.results.assert_called_once_with(
+            use_etag=False
+        )
+        self.assertEqual(len(char_item_ops), 2)
+        self.assertEqual(len(corp_item_ops), 2)
+        for op in char_item_ops + corp_item_ops:
+            op.results.assert_called_once_with(use_etag=False)
+
 
 @patch(MODULE_PATH + ".esi")
 class TestOwnerGetLocationName(NoSocketsTestCase):
@@ -654,6 +743,9 @@ class TestOwnerGetLocationName(NoSocketsTestCase):
 
         self.assertEqual(result, "My structure")
         mock_esi.client.Universe.GetUniverseStructuresStructureId.assert_called_once()
+        mock_esi.client.Universe.GetUniverseStructuresStructureId.return_value.result.assert_called_once_with(
+            use_etag=False
+        )
 
     def test_should_return_unknown_when_structure_endpoint_errors(self, mock_esi):
         mock_esi.client.Universe.GetUniverseStructuresStructureId.return_value.result.side_effect = OSError(
@@ -694,6 +786,9 @@ class TestEveEntityManager(NoSocketsTestCase):
         self.assertEqual(entity.id, 2112000001)
         self.assertEqual(entity.name, "Pilot One")
         self.assertTrue(EveEntity.objects.filter(id=2112000001).exists())
+        mock_esi.client.Universe.PostUniverseNames.return_value.results.assert_called_once_with(
+            use_etag=False, return_response=True
+        )
 
     def test_get_or_create_esi_fallback_when_esi_returns_empty(self, mock_esi):
         mock_esi.client.Universe.PostUniverseNames.return_value.results.return_value = (

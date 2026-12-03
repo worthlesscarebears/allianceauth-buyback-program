@@ -362,7 +362,9 @@ class Owner(models.Model):
                         character_id=character_id,
                         contract_id=contract.contract_id,
                         token=token,
-                    ).results()
+                    ).results(
+                        use_etag=False
+                    )
 
                 else:
                     logger.debug(
@@ -373,7 +375,9 @@ class Owner(models.Model):
                         corporation_id=corporation_id,
                         contract_id=contract.contract_id,
                         token=token,
-                    ).results()
+                    ).results(
+                        use_etag=False
+                    )
 
                 logger.debug(
                     "%s items found in contract %s"
@@ -700,7 +704,9 @@ class Owner(models.Model):
                         character_id=character_id,
                         contract_id=contract.contract_id,
                         token=token,
-                    ).results()
+                    ).results(
+                        use_etag=False
+                    )
 
                 else:
                     logger.debug(
@@ -711,7 +717,9 @@ class Owner(models.Model):
                         corporation_id=corporation_id,
                         contract_id=contract.contract_id,
                         token=token,
-                    ).results()
+                    ).results(
+                        use_etag=False
+                    )
 
                 logger.debug(
                     "%s items found in contract %s"
@@ -815,7 +823,7 @@ class Owner(models.Model):
         esi_contracts = esi.client.Contracts.GetCharactersCharacterIdContracts(
             character_id=character_id,
             token=token,
-        ).results()
+        ).results(use_etag=False)
 
         return [
             c
@@ -831,7 +839,7 @@ class Owner(models.Model):
         esi_contracts = esi.client.Contracts.GetCorporationsCorporationIdContracts(
             corporation_id=corporation_id,
             token=token,
-        ).results()
+        ).results(use_etag=False)
 
         return [
             c
@@ -1586,7 +1594,7 @@ class EveEntityManager(models.Manager):
         for missing in utils.batched(missing_ids, 1000):
             names, response = esi.client.Universe.PostUniverseNames(
                 body=list(missing)
-            ).results(return_response=True)
+            ).results(use_etag=False, return_response=True)
 
             if response is not None and response.status_code == 304:
                 continue
