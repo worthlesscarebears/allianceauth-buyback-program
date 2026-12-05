@@ -35,4 +35,9 @@
        prettier.enable = true;
        trufflehog.enable = true;
      };
+
+    enterTest = ''
+      set -euo pipefail
+      DJANGO_SETTINGS_MODULE=testauth.settings.local python runtests.py buybackprogram -v 2
+    '';
 }
