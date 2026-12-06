@@ -1,4 +1,4 @@
-# Buyback Program
+# Worthless Carebears Alliance Auth Buyback Program
 
 An Alliance Auth app for creating buyback programs and to allow users calculate prices for buyback contracts. Designed to be very transparent for the user and fast to use for the managers.
 
