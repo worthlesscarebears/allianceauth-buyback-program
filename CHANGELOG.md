@@ -32,6 +32,18 @@ Section Order:
 ### Removed
 ### Security
 -->
+## [3.0.0](https://github.com/worthlesscarebears/allianceauth-buyback-program/compare/v2.3.3...v3.0.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* Update README.md ([#14](https://github.com/worthlesscarebears/allianceauth-buyback-program/issues/14))
+
+### Bug Fixes
+
+* real readme cleanup ([#16](https://github.com/worthlesscarebears/allianceauth-buyback-program/issues/16)) ([26a1786](https://github.com/worthlesscarebears/allianceauth-buyback-program/commit/26a1786a35fb817140c30092c924902a692f19a7))
+* Update README.md ([#14](https://github.com/worthlesscarebears/allianceauth-buyback-program/issues/14)) ([4636564](https://github.com/worthlesscarebears/allianceauth-buyback-program/commit/4636564ef7e96429534bd07a5542216d5cbafca5))
+
 ## [2.3.3] - 2025-10-17
 
 ### Fixed
