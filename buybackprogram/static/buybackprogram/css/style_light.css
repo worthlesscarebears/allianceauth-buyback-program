@@ -775,3 +775,16 @@ table.dataTable td {
     margin-top: 0.5em;
   }
 }
+
+:is([data-bs-theme="dark"], [data-theme="darkly"]) .bb .bb-button,
+:is([data-bs-theme="dark"], [data-theme="darkly"]) .bb text,
+:is([data-bs-theme="dark"], [data-theme="darkly"]) .bb-axis-y text,
+:is([data-bs-theme="dark"], [data-theme="darkly"]) .bb-axis-y2 text,
+:is([data-bs-theme="dark"], [data-theme="darkly"])
+  .bb-chart-arcs
+  .bb-chart-arcs-title {
+  fill: #fff;
+}
+:is([data-bs-theme="dark"], [data-theme="darkly"]) .bb-tooltip {
+  color: #000 !important;
+}
