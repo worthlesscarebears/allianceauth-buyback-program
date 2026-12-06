@@ -16,5 +16,4 @@ $(function () {
       url: "/buybackprogram/marketgroup_autocomplete/",
     },
   });
-
 });
