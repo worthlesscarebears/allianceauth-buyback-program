@@ -76,7 +76,7 @@
 {% block extra_javascript %}
 {% if has_data %}
 <script type="text/javascript" src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.2/d3.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/billboard.js/3.18.0/billboard.min.js" integrity="sha512-yVNcNr+YxGYXs/I51tynYW8+58X+6mwIf/0PCrAMtYjstisEjc1RtGLmwZtybx9FBLk/MX4745LYSxOWXnD+Fg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/billboard.js/4.1.5/billboard.min.js" integrity="sha512-QD5R4vH88v824jkwfwYf/gOGY6h+S6nWqjaPtW168F29cet5e9+hEqYtt0aXLNIUJgE02NIkYMREdLrxsTUeIA==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script type="text/javascript">
 {% autoescape off %}
 function exportToCsv(filename, rows) {
@@ -120,11 +120,32 @@ function exportToCsv(filename, rows) {
     }
 }
 
+var itemiskChart;
+var itemqChart;
+
 function render(k) {
 	const cat2items = {{categories}};
+	var iskColumns = [];
+	var qColumns = [];
 
-	var itemisk = bb.generate({
-		data: { x: "x", columns: [], type: "line", },
+	if (cat2items[k] && cat2items[k].length > 0) {
+		iskColumns.push(data["x"]);
+		qColumns.push(data["x"]);
+		cat2items[k].forEach(function(it) {
+			iskColumns.push(data["items"][it][0]);
+			qColumns.push(data["items"][it][1]);
+		});
+	}
+
+	if (itemiskChart) {
+		itemiskChart.destroy();
+	}
+	if (itemqChart) {
+		itemqChart.destroy();
+	}
+
+	itemiskChart = bb.generate({
+		data: { x: "x", columns: iskColumns, type: "line", },
 		axis: {
 			x: {
 				type: "timeseries",
@@ -145,8 +166,8 @@ function render(k) {
 		bindto:"#itemisk"
 	});
 
-	var itemq = bb.generate({
-		data: { x: "x", columns: [], type: "line", },
+	itemqChart = bb.generate({
+		data: { x: "x", columns: qColumns, type: "line", },
 		axis: {
 			x: {
 				type: "timeseries",
@@ -160,10 +181,6 @@ function render(k) {
 			},
 		},
 		bindto:"#itemq"
-	});
-	cat2items[k].forEach(function(it) {
-		itemisk.load({columns: [data['x'], data["items"][it][0]]});
-		itemq.load({columns: [data['x'], data["items"][it][1]]});
 	});
 }
 
@@ -182,7 +199,6 @@ var hscaling;
 		data: {
 			x: "x",
 			columns: [ data["x"], data["overall"]["all"][0], data["donations"]["all"][0] ],
-			axes: { isk: "y"},
 		},
 		axis: {
 			x: {
@@ -206,7 +222,6 @@ var hscaling;
 		data: {
 			x: "x",
 			columns: [ data["x"], data["overall"]["all"][1], data["donations"]["all"][1] ],
-			axes: { isk: "y"},
 		},
 		axis: {
 			x: {
@@ -221,8 +236,23 @@ var hscaling;
 		bindto:"#donations"
 	});
 
+	var html = "";
+	var catIskColumns = [];
+	var catQColumns = [];
+	var categoryEntries = Object.entries(data.categories || {});
+	if (categoryEntries.length > 0) {
+		catIskColumns.push(data["x"]);
+		catQColumns.push(data["x"]);
+		for (const [key, value] of categoryEntries) {
+			html += '<button type="button" class="btn btn-secondary" onclick="render(\'' + key + '\')">' + key + '</button>';
+			catIskColumns.push(value[0]);
+			catQColumns.push(value[1]);
+		}
+	}
+	$("#categories").html(html);
+
 	var catisk = bb.generate({
-		data: { x: "x", columns: [], type: "line", },
+		data: { x: "x", columns: catIskColumns, type: "line", },
 		axis: {
 			x: {
 				type: "timeseries",
@@ -244,7 +274,7 @@ var hscaling;
 	});
 
 	var catq = bb.generate({
-		data: { x: "x", columns: [], type: "line", },
+		data: { x: "x", columns: catQColumns, type: "line", },
 		axis: {
 			x: {
 				type: "timeseries",
@@ -268,16 +298,6 @@ var hscaling;
 	  bindto: "#lastthree"
 	});
 
-
-	var html = "";
-	for (const [key, value] of Object.entries(data.categories)) {
-		html += '<button type="button" class="btn btn-secondary" onclick="render(\'' + key + '\')">' + key + '</button>';
-
-		catisk.load({columns: [data['x'], value[0]]});
-		catq.load({columns: [data['x'], value[1]]});
-	}
-	$("#categories").html(html);
-
 })();
 {% endautoescape %}
 </script>
@@ -285,6 +305,9 @@ var hscaling;
 {% endblock %}
 
 {% block extra_css %}
+{% if has_data %}
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/billboard.js/4.1.5/billboard.min.css" integrity="sha512-v2r1O6DTKh/1j7Wm7Wvt1JvnCg/8WzcDqfD7YX3wH0K1PAxw2yz+ganSFMhE1dSXbafkJU3o7BPyhP3gwjbOig==" crossorigin="anonymous" referrerpolicy="no-referrer" />
+{% endif %}
 
 {% include "buybackprogram/bundles/buybackprogram-css-light.html" %}
 
