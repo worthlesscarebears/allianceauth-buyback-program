@@ -1,0 +1,18 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "011f3c2481a1fcd99cedf682cb2192bb2830c61f",
+  "packages": {
+    ".": {
+      "release-type": "python",
+      "package-name": "worthlesscarebears-allianceauth-buyback-program",
+      "changelog-path": "CHANGELOG.md",
+      "include-component-in-tag": false,
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "buybackprogram/__init__.py"
+        }
+      ]
+    }
+  }
+}

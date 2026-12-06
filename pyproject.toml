@@ -3,7 +3,7 @@ requires = ["flit_core >=3.2,<4"]
 build-backend = "flit_core.buildapi"
 
 [project]
-name = "aa-buybackprogram"
+name = "worthlesscarebears-allianceauth-buyback-program"
 dynamic = ["version", "description"]
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -34,7 +34,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://gitlab.com/paulipa/allianceauth-buyback-program"
+Homepage = "https://github.com/worthlesscarebears/allianceauth-buyback-program"
 
 [tool.flit.module]
 name = "buybackprogram"
