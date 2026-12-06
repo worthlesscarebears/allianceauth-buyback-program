@@ -78,11 +78,11 @@ An Alliance Auth app for creating buyback programs and to allow users calculate 
 
 ### Step 2 - Install App
 
-1. Activate your venv ```source /home/allianceserver/venv/auth/bin/activate```
-1. Install the plugin ```pip install aa-buybackprogram```
-1. Add ```'buybackprogram',``` into your settings/local.py installed apps section
-1. Run migrations ```python manage.py migrate```
-1. Collect static files ```python manage.py collectstatic```
+1. Activate your venv `source /home/allianceserver/venv/auth/bin/activate`
+1. Install the plugin `pip install aa-buybackprogram`
+1. Add `'buybackprogram',` into your settings/local.py installed apps section
+1. Run migrations `python manage.py migrate`
+1. Collect static files `python manage.py collectstatic`
 1. Reload supervisor
 
 ### Step 3 - Update EVE Online API Application
@@ -139,17 +139,17 @@ CELERYBEAT_SCHEDULE['buybackprogram_update_program_performance'] = {
 
 You may change the following settings by adding the lines in your `local.py` setting files
 
-Name | Description | Default | Options
--- | -- | -- | --
-BUYBACKPROGRAM_TRACKING_PREFILL | This is the prefill tag you will have on the tracking description for your contracts | `aa-bbp` | Free text input
-BUYBACKPROGRAM_PRICE_JANICE_API_KEY | The API key used to access the Janice API (required). | `""` | Your Janice API key
-BUYBACKPROGRAM_PRICE_JANICE_MARKET | Janice market ID used for appraisals and bulk price lookups (2 = Jita 4-4). | `2` | Any valid Janice market ID
-BUYBACKPROGRAM_PRICE_SOURCE_NAME | Display name of your price source shown in the UI. | `Jita` | Free text input
-BUYBACKPROGRAM_PRICE_INSTANT_PRICES | By default top 5% average 5-day median prices are used. Set to `True` to use immediate 5-day median prices instead. | `False` | `False`, `True`
-BUYBACKPROGRAM_PRICE_CACHE_TTL_MINUTES | Cache TTL in minutes for derived ore/material prices stored in `ItemPrices`. | `60` | Any non-negative integer (minutes)
-BUYBACKPROGRAM_PRICE_AGE_WARNING_LIMIT | Limit in hours when a cached item price is considered outdated. | `48` | Any non-negative integer (hours)
-BUYBACKPROGRAM_UNUSED_TRACKING_PURGE_LIMIT | Time limit to remove unlinked tracking objects from the database. Set to 0 to never purge any tracking objects. | `48` | Any number in hours
-BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS | Determines if we will track and store contracts that start with the prefill phrase but do not have any actual tracking hits in database. | `True` | `True`, `False`
+| Name                                       | Description                                                                                                                              | Default  | Options                            |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | -------- | ---------------------------------- |
+| BUYBACKPROGRAM_TRACKING_PREFILL            | This is the prefill tag you will have on the tracking description for your contracts                                                     | `aa-bbp` | Free text input                    |
+| BUYBACKPROGRAM_PRICE_JANICE_API_KEY        | The API key used to access the Janice API (required).                                                                                    | `""`     | Your Janice API key                |
+| BUYBACKPROGRAM_PRICE_JANICE_MARKET         | Janice market ID used for appraisals and bulk price lookups (2 = Jita 4-4).                                                              | `2`      | Any valid Janice market ID         |
+| BUYBACKPROGRAM_PRICE_SOURCE_NAME           | Display name of your price source shown in the UI.                                                                                       | `Jita`   | Free text input                    |
+| BUYBACKPROGRAM_PRICE_INSTANT_PRICES        | By default top 5% average 5-day median prices are used. Set to `True` to use immediate 5-day median prices instead.                      | `False`  | `False`, `True`                    |
+| BUYBACKPROGRAM_PRICE_CACHE_TTL_MINUTES     | Cache TTL in minutes for derived ore/material prices stored in `ItemPrices`.                                                             | `60`     | Any non-negative integer (minutes) |
+| BUYBACKPROGRAM_PRICE_AGE_WARNING_LIMIT     | Limit in hours when a cached item price is considered outdated.                                                                          | `48`     | Any non-negative integer (hours)   |
+| BUYBACKPROGRAM_UNUSED_TRACKING_PURGE_LIMIT | Time limit to remove unlinked tracking objects from the database. Set to 0 to never purge any tracking objects.                          | `48`     | Any number in hours                |
+| BUYBACKPROGRAM_TRACK_PREFILL_CONTRACTS     | Determines if we will track and store contracts that start with the prefill phrase but do not have any actual tracking hits in database. | `True`   | `True`, `False`                    |
 
 Note: Prices are sourced from the configured Janice market (`BUYBACKPROGRAM_PRICE_JANICE_MARKET`, default `2` for Jita 4-4) using 5-day median prices (top 5% average by default, or immediate prices if `BUYBACKPROGRAM_PRICE_INSTANT_PRICES = True`).
 
@@ -157,13 +157,13 @@ Note: Prices are sourced from the configured Janice market (`BUYBACKPROGRAM_PRIC
 
 Overview of all permissions in this program. Note that all permissions are in the "general" section.
 
-Name | Purpose | Example Target Audience
--- | -- | --
-basic_access | Can access this app and see own statics. Can use buyback programs that are allowed by the buyback restriction rules. | Member State
-manage_programs | Can create new locations and buyback programs and manage their own buyback programs. Can see own buyback programs statics. | Buyback managers
-see_leaderboard | Can see the leaderboard stats for the programs that are visible for the user | Member State
-see_performance | Can see the performance stats for the programs that are visible to the user | Member / Managers
-see_all_statics | Can see all statistics in all buyback programs | Leadership
+| Name            | Purpose                                                                                                                    | Example Target Audience |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| basic_access    | Can access this app and see own statics. Can use buyback programs that are allowed by the buyback restriction rules.       | Member State            |
+| manage_programs | Can create new locations and buyback programs and manage their own buyback programs. Can see own buyback programs statics. | Buyback managers        |
+| see_leaderboard | Can see the leaderboard stats for the programs that are visible for the user                                               | Member State            |
+| see_performance | Can see the performance stats for the programs that are visible to the user                                                | Member / Managers       |
+| see_all_statics | Can see all statistics in all buyback programs                                                                             | Leadership              |
 
 ### Step 7 - Program Setup
 
