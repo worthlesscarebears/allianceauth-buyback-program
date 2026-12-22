@@ -32,6 +32,13 @@ Section Order:
 ### Removed
 ### Security
 -->
+## [3.0.1](https://github.com/worthlesscarebears/allianceauth-buyback-program/compare/v3.0.0...v3.0.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** update dependency django-eveonline-sde to v2 ([#13](https://github.com/worthlesscarebears/allianceauth-buyback-program/issues/13)) ([50b89a1](https://github.com/worthlesscarebears/allianceauth-buyback-program/commit/50b89a1d356108eadea1b43439daa37f6af0bf1d))
+
 ## [3.0.0](https://github.com/worthlesscarebears/allianceauth-buyback-program/compare/v2.3.3...v3.0.0) (2026-12-06)
 
 
