@@ -2,5 +2,5 @@
 
 default_app_config = "buybackprogram.apps.BuybackProgramConfig"
 
-__version__ = "3.0.0"  # x-release-please-version
+__version__ = "3.0.1"  # x-release-please-version
 __title__ = "Buyback Program"
